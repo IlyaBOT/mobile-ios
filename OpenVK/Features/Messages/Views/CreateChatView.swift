@@ -663,21 +663,12 @@ private struct ChatFullScreenView: View {
 
     var body: some View {
         NavigationView {
-            ChatView(conversation: conversation)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        Button {
-                            dismiss()
-                            if let onClose {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: onClose)
-                            }
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 16, weight: .semibold))
-                        }
-                        .accessibilityLabel("Закрыть чат")
-                    }
+            ChatView(conversation: conversation, onBack: {
+                dismiss()
+                if let onClose {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: onClose)
                 }
+            })
         }
         .navigationViewStyle(.stack)
     }

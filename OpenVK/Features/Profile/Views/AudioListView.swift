@@ -1219,6 +1219,81 @@ private final class TabBarTrackerView: UIView {
     }
 }
 
+private struct TabletPlayerCoversContentKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var tabletPlayerCoversContent: Bool {
+        get { self[TabletPlayerCoversContentKey.self] }
+        set { self[TabletPlayerCoversContentKey.self] = newValue }
+    }
+}
+
+struct TabletAudioPlayerDock: ViewModifier {
+    let isEnabled: Bool
+    @ObservedObject private var player = AudioPlayerService.shared
+    @State private var dragOffset: CGFloat = 0
+
+    private let height: CGFloat = 96
+
+    private var track: AudioTrack? { isEnabled ? player.currentTrack : nil }
+
+    func body(content: Content) -> some View {
+        VStack(spacing: 0) {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .environment(\.tabletPlayerCoversContent, track != nil && player.isExpanded)
+            if let track {
+                GeometryReader { geometry in
+                    sheet(track, width: geometry.size.width, docked: true)
+                }
+                .frame(height: height)
+                .opacity(player.isExpanded ? 0 : 1)
+                .accessibilityHidden(player.isExpanded)
+                .allowsHitTesting(!player.isExpanded)
+            }
+        }
+        .overlay {
+            if let track, player.isExpanded {
+                GeometryReader { geometry in
+                    let collapseDistance = max(0, geometry.size.height - height)
+                    let offset = min(max(0, dragOffset), collapseDistance)
+                    sheet(track, width: geometry.size.width, docked: false,
+                          progress: collapseDistance > 0 ? 1 - offset / collapseDistance : 1,
+                          collapseDistance: collapseDistance)
+                        .background(Color(.systemBackground).ignoresSafeArea(.container))
+                        .offset(y: offset)
+                }
+            }
+        }
+    }
+
+    private func sheet(_ track: AudioTrack, width: CGFloat, docked: Bool,
+                       progress: CGFloat = 0, collapseDistance: CGFloat = 0) -> some View {
+        AudioPlayerSheet(track: track, expansionProgress: progress,
+                         bottomInset: 0, miniPlayerHeight: height,
+                         isIOS26: supportsGlassAudioPlayer, screenWidth: width,
+                         dragOffset: $dragOffset, collapsedOffset: collapseDistance,
+                         onExpand: expand, isDocked: docked)
+    }
+
+    private func expand() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
+            dragOffset = 0
+            player.isExpanded = true
+        }
+    }
+}
+
+private var supportsGlassAudioPlayer: Bool {
+#if compiler(>=6.2)
+    if #available(iOS 26.0, *) { return true }
+#endif
+    return false
+}
+
 struct GlobalAudioPlayerOverlay: View {
     let bottomInset: CGFloat
     @ObservedObject private var player = AudioPlayerService.shared
@@ -1226,18 +1301,8 @@ struct GlobalAudioPlayerOverlay: View {
     @State private var dragOffset: CGFloat = 0
     @State private var measuredTabBarInset: CGFloat = 0
 
-    private var isTablet: Bool { UIDevice.current.userInterfaceIdiom == .pad }
-    private var miniPlayerHeight: CGFloat { isTablet ? 96 : 52 }
+    private let miniPlayerHeight: CGFloat = 52
     private let tabBarBaseHeight: CGFloat = 49
-
-    private var isIOS26OrNewer: Bool {
-#if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            return true
-        }
-#endif
-        return false
-    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -1247,16 +1312,14 @@ struct GlobalAudioPlayerOverlay: View {
                     ? CGFloat(0)
                     : max(0, globalFrame.maxY - keyboard.endFrame.minY)
                 let effectiveTabBarInset: CGFloat = {
-                    // The iPad sidebar replaces the iPhone tab bar.
-                    if isTablet { return bottomInset }
                     if measuredTabBarInset > 0 { return measuredTabBarInset }
-                    let baseBarHeight: CGFloat = isIOS26OrNewer ? 128 : tabBarBaseHeight
+                    let baseBarHeight: CGFloat = supportsGlassAudioPlayer ? 128 : tabBarBaseHeight
                     return baseBarHeight + bottomInset
                 }()
                 let dockInset = keyboardOverlap > 0
                     ? keyboardOverlap
                     : effectiveTabBarInset
-                let floatGap: CGFloat = keyboardOverlap > 0 ? 0 : (isTablet ? 8 : (isIOS26OrNewer ? 8 : 0))
+                let floatGap: CGFloat = keyboardOverlap > 0 ? 0 : (supportsGlassAudioPlayer ? 8 : 0)
                 let collapsedOffset = max(
                     0,
                     geometry.size.height - dockInset - miniPlayerHeight - floatGap
@@ -1272,12 +1335,11 @@ struct GlobalAudioPlayerOverlay: View {
                     expansionProgress: expansionProgress,
                     bottomInset: bottomInset,
                     miniPlayerHeight: miniPlayerHeight,
-                    isIOS26: isIOS26OrNewer,
+                    isIOS26: supportsGlassAudioPlayer,
                     screenWidth: geometry.size.width,
                     dragOffset: $dragOffset,
                     collapsedOffset: collapsedOffset,
-                    onExpand: expandPlayer,
-                    onCollapse: collapsePlayer
+                    onExpand: expandPlayer
                 )
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .offset(y: sheetOffset)
@@ -1298,13 +1360,6 @@ struct GlobalAudioPlayerOverlay: View {
         withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
             dragOffset = 0
             player.isExpanded = true
-        }
-    }
-
-    private func collapsePlayer() {
-        withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.88)) {
-            dragOffset = 0
-            player.isExpanded = false
         }
     }
 }
@@ -1364,7 +1419,7 @@ private struct AudioPlayerSheet: View {
     @Binding var dragOffset: CGFloat
     let collapsedOffset: CGFloat
     let onExpand: () -> Void
-    let onCollapse: () -> Void
+    var isDocked = false
 
     @ObservedObject private var player = AudioPlayerService.shared
 
@@ -1458,34 +1513,47 @@ private struct AudioPlayerSheet: View {
         .clipped()
     }
 
+    private var playerHeader: some View {
+        ZStack(alignment: .center) {
+            Color(.systemBackground)
+                .opacity(expandedOpacity)
+
+            Capsule()
+                .fill(Color(.tertiaryLabel))
+                .frame(width: 38, height: 5)
+                .padding(.top, 44)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .opacity(expandedOpacity)
+
+            if miniOpacity > 0.001 {
+                miniPlayerCard
+                    .opacity(miniOpacity)
+                    .simultaneousGesture(horizontalSwipeGesture)
+                    .simultaneousGesture(dismissMiniPlayerGesture)
+            }
+        }
+        .frame(height: miniPlayerHeight)
+        .contentShape(Rectangle())
+        .playerDragDismiss(dragOffset: $dragOffset, collapsedOffset: collapsedOffset)
+        .onTapGesture {
+            if progress < 0.5 {
+                onExpand()
+            }
+        }
+    }
+
     var body: some View {
+        if isDocked {
+            playerHeader
+                .background(Color(.systemBackground).ignoresSafeArea(.container, edges: .bottom))
+        } else {
+            expandedSheet
+        }
+    }
+
+    private var expandedSheet: some View {
         VStack(spacing: 0) {
-            ZStack(alignment: .center) {
-                Color(.systemBackground)
-                    .opacity(expandedOpacity)
-
-                Capsule()
-                    .fill(Color(.tertiaryLabel))
-                    .frame(width: 38, height: 5)
-                    .padding(.top, 44)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .opacity(expandedOpacity)
-
-                if miniOpacity > 0.001 {
-                    miniPlayerCard
-                        .opacity(miniOpacity)
-                        .simultaneousGesture(horizontalSwipeGesture)
-                        .simultaneousGesture(dismissMiniPlayerGesture)
-                }
-            }
-            .frame(height: miniPlayerHeight)
-            .contentShape(Rectangle())
-            .playerDragDismiss(dragOffset: $dragOffset, collapsedOffset: collapsedOffset)
-            .onTapGesture {
-                if progress < 0.5 {
-                    onExpand()
-                }
-            }
+            playerHeader
 
             ExpandedAudioPlayerView(
                 track: player.currentTrack ?? track,

@@ -169,6 +169,7 @@ struct ConversationRow: View {
             }
         }
         .padding(.vertical, 5)
+        .contentShape(Rectangle())
         .onChange(of: typingText) { value in
             if value != nil { typingDots = 1 }
         }

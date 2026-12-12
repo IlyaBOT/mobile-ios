@@ -84,6 +84,12 @@ final class ChatViewModel: ObservableObject {
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
+    func open() {
+        startListening()
+        guard !didLoadMessages else { return }
+        load()
+    }
+
     func load() {
         if conversation.isChat { refreshPinnedMessage() }
         guard !isLoading, !isLoadingOlder else { return }

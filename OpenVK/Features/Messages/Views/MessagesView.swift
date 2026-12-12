@@ -8,8 +8,10 @@ import SwiftUI
 struct MessagesView: View {
     @StateObject private var viewModel = MessagesViewModel()
     @ObservedObject private var longPoll = LongPollService.shared
+    @Environment(\.tabletWindowIsLandscape) private var tabletWindowIsLandscape
     @AppStorage("openvk.ipad.split_chats") private var splitChats = false
     @State private var selectedConversation: Conversation?
+    @State private var prefersConversationList = false
     @State private var tabletShowingArchive = false
     @State private var showCreateChat = false
     @State private var showsArchive = false
@@ -18,21 +20,21 @@ struct MessagesView: View {
     @State private var conversationToLeave: Conversation?
     @Binding var selectedMedia: Attachment?
     @Binding var owningPost: Post?
+    private let isCoveredBySidebar: Bool
 
     init(
         selectedMedia: Binding<Attachment?> = .constant(nil),
-        owningPost: Binding<Post?> = .constant(nil)
+        owningPost: Binding<Post?> = .constant(nil),
+        isCoveredBySidebar: Bool = false
     ) {
         _selectedMedia = selectedMedia
         _owningPost = owningPost
+        self.isCoveredBySidebar = isCoveredBySidebar
     }
 
     var body: some View {
         Group {
-            if UIDevice.current.userInterfaceIdiom == .pad && splitChats {
-                // Do not embed the 30:70 layout in the outer navigation stack.
-                // It otherwise adds a second title/search toolbar across both
-                // columns and pushes the conversation far below its own header.
+            if UIDevice.current.userInterfaceIdiom == .pad {
                 tabletSplitContent
             } else {
                 MessagesNavigationContainer {
@@ -143,12 +145,6 @@ struct MessagesView: View {
                 self.selectedConversation = nil
             }
         }
-        .onChange(of: splitChats) { enabled in
-            if !enabled {
-                selectedConversation = nil
-                tabletShowingArchive = false
-            }
-        }
         .onReceive(NotificationCenter.default.publisher(for: .openvkConversationUnreadCountDidChange)) {
             viewModel.updateUnreadCount($0)
         }
@@ -244,11 +240,11 @@ struct MessagesView: View {
     @ViewBuilder
     private var archiveNavigableContent: some View {
         if #available(iOS 16.0, *) {
-            mainMessageContent.navigationDestination(isPresented: $showsArchive) {
+            content.navigationDestination(isPresented: $showsArchive) {
                 archivedChats
             }
         } else {
-            mainMessageContent.background(
+            content.background(
                 NavigationLink(destination: archivedChats, isActive: $showsArchive) {
                     EmptyView()
                 }
@@ -257,49 +253,64 @@ struct MessagesView: View {
         }
     }
 
-    @ViewBuilder
-    private var mainMessageContent: some View {
-        if UIDevice.current.userInterfaceIdiom == .pad && splitChats {
-            tabletSplitContent
-        } else {
-            content
+    private var tabletSplitContent: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let showsBoth = splitChats && tabletWindowIsLandscape && width >= 620
+            let showsList = showsBoth || selectedConversation == nil || prefersConversationList
+            let showsDetail = showsBoth || !showsList
+            let listWidth = showsBoth ? max(220, width * 0.30) : width
+            let detailWidth = showsBoth ? width - listWidth - 1 : width
+
+            ZStack(alignment: .leading) {
+                tabletConversationList
+                    .frame(width: listWidth)
+                    .opacity(showsList ? 1 : 0)
+                    .allowsHitTesting(showsList)
+                    .accessibilityHidden(!showsList)
+
+                if showsBoth {
+                    Divider().frame(width: 1).offset(x: listWidth)
+                }
+
+                tabletConversationDetail(showsBoth: showsBoth, isVisible: showsDetail)
+                    .frame(width: detailWidth)
+                    .offset(x: showsBoth ? listWidth + 1 : 0)
+                    .opacity(showsDetail ? 1 : 0)
+                    .allowsHitTesting(showsDetail)
+                    .accessibilityHidden(!showsDetail)
+            }
+            .frame(width: width, height: geometry.size.height, alignment: .leading)
         }
     }
 
-    private var tabletSplitContent: some View {
-        GeometryReader { geometry in
-            HStack(spacing: 0) {
-                tabletConversationList
-                    .frame(width: geometry.size.width * 0.30, height: geometry.size.height)
-                Divider()
-
-                Group {
-                    if let conversation = selectedConversation {
-                        NavigationView {
-                            ChatView(
-                                conversation: conversation,
-                                selectedMedia: $selectedMedia,
-                                owningPost: $owningPost
-                            )
-                        }
-                        .navigationViewStyle(StackNavigationViewStyle())
-                        .id(conversation.id)
-                    } else {
-                        VStack(spacing: 12) {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.system(size: 38))
-                                .foregroundStyle(.secondary)
-                            Text("Выберите диалог")
-                                .font(.title3.weight(.semibold))
-                            Text("Сообщения откроются справа от списка чатов.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+    @ViewBuilder
+    private func tabletConversationDetail(showsBoth: Bool, isVisible: Bool) -> some View {
+        if let conversation = selectedConversation {
+            MessagesNavigationContainer {
+                ChatView(
+                    conversation: conversation,
+                    selectedMedia: $selectedMedia,
+                    owningPost: $owningPost,
+                    showsBackButton: !showsBoth,
+                    isConversationVisible: isVisible && !isCoveredBySidebar,
+                    reservesSidebarButtonSpace: !showsBoth,
+                    onBack: { prefersConversationList = true }
+                )
             }
+            .id(conversation.id)
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 38))
+                    .foregroundStyle(.secondary)
+                Text("Выберите диалог")
+                    .font(.title3.weight(.semibold))
+                Text("Сообщения откроются справа от списка чатов.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -332,7 +343,8 @@ struct MessagesView: View {
                     .accessibilityLabel("Написать сообщение")
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, tabletMenuButtonWidth + 6)
+            .padding(.trailing, 14)
             .frame(height: 48)
 
             if tabletShowingArchive {
@@ -367,6 +379,7 @@ struct MessagesView: View {
             ForEach(viewModel.archivedConversations) { conversation in
                 Button {
                     selectedConversation = conversation
+                    prefersConversationList = false
                 } label: {
                     ConversationRow(conversation: conversation,
                                     typingText: viewModel.typingText(for: conversation))
@@ -415,9 +428,10 @@ struct MessagesView: View {
             List {
                 ForEach(viewModel.displayedConversations) { conversation in
                     Group {
-                        if UIDevice.current.userInterfaceIdiom == .pad && splitChats {
+                        if UIDevice.current.userInterfaceIdiom == .pad {
                             Button {
                                 selectedConversation = conversation
+                                prefersConversationList = false
                             } label: {
                                 ConversationRow(
                                     conversation: conversation,

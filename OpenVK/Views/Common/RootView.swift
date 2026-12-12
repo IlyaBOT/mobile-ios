@@ -72,12 +72,13 @@ struct RootView: View {
     }
 
     private var legacyTopInsetCorrection: CGFloat {
-        guard #unavailable(iOS 16.0), didRotateToLandscape,
-              isPortrait || UIDevice.current.userInterfaceIdiom == .pad else { return 0 }
+        guard #unavailable(iOS 16.0), UIDevice.current.userInterfaceIdiom == .phone,
+              didRotateToLandscape, isPortrait else { return 0 }
         return max(0, portraitTopInset - currentTopInset)
     }
 
     private func updateSafeArea(from geometry: GeometryProxy) {
+        guard #unavailable(iOS 16.0), UIDevice.current.userInterfaceIdiom == .phone else { return }
         let portrait = geometry.size.height > geometry.size.width
         let topInset = geometry.safeAreaInsets.top
         isPortrait = portrait

@@ -7,12 +7,24 @@
 
 import SwiftUI
 
+private struct TabletWindowIsLandscapeKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var tabletWindowIsLandscape: Bool {
+        get { self[TabletWindowIsLandscapeKey.self] }
+        set { self[TabletWindowIsLandscapeKey.self] = newValue }
+    }
+}
+
 struct MainTabView: View {
 
     @EnvironmentObject var auth: AuthService
     @State private var selectedTab: AppTab = .feed
     @State private var tabletDestination: TabletSidebarDestination = .feed
     @State private var tabletSidebarVisible = false
+    @State private var tabletWindowIsLandscape = false
     @State private var showNewPost = false
     @State private var topInset: CGFloat = 0
     @State private var bottomInset: CGFloat = 0
@@ -58,7 +70,7 @@ struct MainTabView: View {
                 .zIndex(100)
             }
 
-            if selectedMedia == nil {
+            if UIDevice.current.userInterfaceIdiom != .pad, selectedMedia == nil {
                 GlobalAudioPlayerOverlay(bottomInset: bottomInset)
                     .zIndex(200)
             }
@@ -153,11 +165,14 @@ struct MainTabView: View {
     // the active chat, media gallery or profile to re-evaluate its body.
     private var tabletNavigation: some View {
         GeometryReader { geometry in
-            let sidebarWidth = min(290, max(240, geometry.size.width * 0.26))
+            let sidebarWidth = min(290, max(240, geometry.size.width * 0.26), geometry.size.width)
 
             ZStack(alignment: .leading) {
                 tabletContent
+                    .padding(.top, tabletDestination == .messages ? 0 : tabletMenuButtonWidth)
+                    .modifier(TabletAudioPlayerDock(isEnabled: selectedMedia == nil))
                     .frame(width: geometry.size.width, height: geometry.size.height)
+                    .accessibilityHidden(tabletSidebarVisible)
 
                 TabletSidebarDrawer(isVisible: $tabletSidebarVisible, sidebarWidth: sidebarWidth) {
                     tabletSidebar
@@ -166,9 +181,9 @@ struct MainTabView: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
             .background(Color(.systemBackground))
             .clipped()
-            .onAppear { bottomInset = geometry.safeAreaInsets.bottom }
-            .onChange(of: geometry.safeAreaInsets.bottom) { bottomInset = $0 }
+            .environment(\.tabletWindowIsLandscape, tabletWindowIsLandscape)
         }
+        .background(TabletWindowOrientation(isLandscape: $tabletWindowIsLandscape))
         .sheet(isPresented: $showNewPost) {
             NewPostView(isPresented: $showNewPost)
                 .accentColor(Color.appAccent)
@@ -185,20 +200,11 @@ struct MainTabView: View {
 
     private var tabletSidebar: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("OpenVK")
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Button {
-                    tabletSidebarVisible = false
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 18))
-                }
-                .accessibilityLabel("Скрыть боковое меню")
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+            Text("OpenVK")
+                .font(.title3.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 18)
+                .frame(height: 52)
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
@@ -273,7 +279,8 @@ struct MainTabView: View {
             }
             .navigationViewStyle(.stack)
         case .messages:
-            MessagesView(selectedMedia: $selectedMedia, owningPost: $owningPost)
+            MessagesView(selectedMedia: $selectedMedia, owningPost: $owningPost,
+                         isCoveredBySidebar: tabletSidebarVisible)
         case .friends:
             NavigationView {
                 FriendsListView(ownerID: auth.currentUser?.uid ?? 0,
@@ -346,111 +353,202 @@ struct MainTabView: View {
     }
 }
 
+let tabletMenuButtonWidth: CGFloat = 48
+let tabletMenuGestureWidth: CGFloat = 24
+
+
+// A UIWindow's aspect ratio is independent of the keyboard and player insets.
+private struct TabletWindowOrientation: UIViewRepresentable {
+    @Binding var isLandscape: Bool
+
+    func makeUIView(context: Context) -> WindowObserver {
+        let observer = WindowObserver()
+        observer.isUserInteractionEnabled = false
+        return observer
+    }
+
+    func updateUIView(_ view: WindowObserver, context: Context) {
+        view.onChange = { landscape in
+            if isLandscape != landscape { isLandscape = landscape }
+        }
+        view.reportSize()
+    }
+
+    final class WindowObserver: UIView {
+        var onChange: ((Bool) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            reportSize()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            reportSize()
+        }
+
+        func reportSize() {
+            guard let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let window else { return }
+                self?.onChange?(window.bounds.width > window.bounds.height)
+            }
+        }
+    }
+}
 
 private struct TabletSidebarDrawer<Sidebar: View>: View {
     @Binding var isVisible: Bool
     let sidebarWidth: CGFloat
-    let sidebar: Sidebar
+    @ViewBuilder let sidebar: () -> Sidebar
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dragProgress: CGFloat?
 
-    @GestureState private var dragTranslation: CGFloat = 0
+    private var progress: CGFloat { dragProgress ?? (isVisible ? 1 : 0) }
 
-    init(isVisible: Binding<Bool>, sidebarWidth: CGFloat,
-         @ViewBuilder sidebar: () -> Sidebar) {
-        _isVisible = isVisible
-        self.sidebarWidth = sidebarWidth
-        self.sidebar = sidebar()
+    private var animation: Animation? {
+        reduceMotion ? nil : .interactiveSpring(response: 0.30, dampingFraction: 0.87)
     }
 
-    private var progress: CGFloat {
-        let requested = (isVisible ? sidebarWidth : 0) + dragTranslation
-        return min(1, max(0, requested / max(1, sidebarWidth)))
+    private func settle(open: Bool) {
+        withAnimation(animation) {
+            isVisible = open
+            dragProgress = nil
+        }
     }
 
-    private var interactiveSwipe: some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .local)
-            .updating($dragTranslation) { value, state, transaction in
-                let dx = value.translation.width
-                guard abs(dx) > abs(value.translation.height) * 1.25 else { return }
-                if isVisible {
-                    state = min(0, dx)
-                } else if value.startLocation.x <= 32 {
-                    state = max(0, dx)
-                }
-                transaction.disablesAnimations = true
-            }
-            .onEnded { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                guard abs(dx) > abs(dy) * 1.25 else { return }
-                let projected = value.predictedEndTranslation.width
-                if isVisible {
-                    if dx < -sidebarWidth * 0.32 || projected < -sidebarWidth * 0.55 {
-                        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.87)) {
-                            isVisible = false
-                        }
-                    }
-                } else if value.startLocation.x <= 32,
-                          dx > sidebarWidth * 0.32 || (value.startLocation.x <= 32 && projected > sidebarWidth * 0.55) {
-                    withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.87)) {
-                        isVisible = true
-                    }
-                }
-            }
+    private func updateDrag(startedOpen: Bool, translation: CGFloat) {
+        let origin: CGFloat = startedOpen ? 1 : 0
+        let nextProgress = min(1, max(0, origin + translation / max(1, sidebarWidth)))
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            dragProgress = nextProgress
+        }
     }
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .topLeading) {
-                Color.black
-                    .opacity(0.24 * progress)
-                    .contentShape(Rectangle())
-                    .allowsHitTesting(progress > 0.001)
-                    .onTapGesture {
-                        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.87)) {
-                            isVisible = false
-                        }
-                    }
-                    .simultaneousGesture(interactiveSwipe)
+                Color.black.opacity(0.24 * progress)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
 
-                sidebar
-                    .frame(width: sidebarWidth, height: geometry.size.height)
-                    .offset(x: (progress - 1) * sidebarWidth)
-                    .shadow(color: .black.opacity(0.2 * progress), radius: 12, x: 4)
-                    .allowsHitTesting(progress > 0.01)
-                    .simultaneousGesture(interactiveSwipe)
-                    .zIndex(1)
-
-                if !isVisible {
-                    // The narrow hit region captures edge swipes without
-                    // intercepting scrolling or tapping in the main content.
+                if isVisible {
                     Color.clear
-                        .frame(width: 26, height: geometry.size.height)
                         .contentShape(Rectangle())
-                        .gesture(interactiveSwipe)
-                        .zIndex(2)
-
-                    Button {
-                        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.87)) {
-                            isVisible = true
-                        }
-                    } label: {
-                        Image(systemName: "sidebar.left")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(Color.appAccent)
-                            .frame(width: 44, height: 44)
-                            .background(.regularMaterial, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Показать боковое меню")
-                    // Below the navigation bar: never obscures a Back button.
-                    .padding(.top, 56)
-                    .padding(.leading, 12)
-                    .zIndex(3)
+                        .onTapGesture { settle(open: false) }
+                        .accessibilityHidden(true)
                 }
+
+                sidebar()
+                    .frame(width: sidebarWidth, height: geometry.size.height)
+                    .shadow(color: .black.opacity(0.2 * progress), radius: 12, x: 4)
+                    .offset(x: (progress - 1) * sidebarWidth)
+                    .allowsHitTesting(isVisible)
+                    .accessibilityHidden(!isVisible)
+
+                Button { settle(open: !isVisible) } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(Color.appAccent)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isVisible ? "Скрыть боковое меню" : "Показать боковое меню")
+                .offset(x: 2 + max(0, sidebarWidth - tabletMenuButtonWidth) * progress, y: 4 * progress)
             }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .animation(.interactiveSpring(response: 0.30, dampingFraction: 0.87),
-                       value: isVisible)
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+            .overlay {
+                TabletSidebarPan(isOpen: isVisible,
+                                 onChange: updateDrag,
+                                 onFinish: { startedOpen, distance, velocity in
+                    let origin: CGFloat = startedOpen ? 1 : 0
+                    let projected = origin + (distance + velocity * 0.18) / max(1, sidebarWidth)
+                    settle(open: projected >= 0.5)
+                }, onCancel: { settle(open: isVisible) })
+                    .allowsHitTesting(false)
+            }
+            .animation(animation, value: isVisible)
+        }
+    }
+}
+
+// The rail owns the opening gesture. Attaching the recognizer to its window
+// keeps a closing drag alive while the drawer moves away from the touch.
+private struct TabletSidebarPan: UIViewRepresentable {
+    let isOpen: Bool
+    let onChange: (Bool, CGFloat) -> Void
+    let onFinish: (Bool, CGFloat, CGFloat) -> Void
+    let onCancel: () -> Void
+
+    func makeUIView(context: Context) -> PanAnchor {
+        let anchor = PanAnchor()
+        // The window receives the gesture; this view only locates the rail.
+        anchor.isUserInteractionEnabled = false
+        return anchor
+    }
+
+    func updateUIView(_ view: PanAnchor, context: Context) {
+        view.configuration = self
+    }
+
+    static func dismantleUIView(_ view: PanAnchor, coordinator: ()) {
+        view.detach()
+    }
+
+    final class PanAnchor: UIView, UIGestureRecognizerDelegate {
+        var configuration: TabletSidebarPan?
+        private weak var gestureWindow: UIWindow?
+        private var startedOpen = false
+        private lazy var pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard gestureWindow !== window else { return }
+            detach()
+            guard let window else { return }
+            pan.delegate = self
+            pan.maximumNumberOfTouches = 1
+            window.addGestureRecognizer(pan)
+            gestureWindow = window
+        }
+
+        func detach() {
+            gestureWindow?.removeGestureRecognizer(pan)
+            gestureWindow = nil
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let configuration, window != nil else { return false }
+            let start = touch.location(in: self)
+            return bounds.contains(start) && (configuration.isOpen || start.x < tabletMenuGestureWidth)
+        }
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let configuration else { return false }
+            let velocity = pan.velocity(in: gestureWindow)
+            let horizontal = configuration.isOpen ? -velocity.x : velocity.x
+            return horizontal > abs(velocity.y) * 1.25
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let configuration else { return }
+            let distance = recognizer.translation(in: gestureWindow).x
+            switch recognizer.state {
+            case .began:
+                startedOpen = configuration.isOpen
+                configuration.onChange(startedOpen, distance)
+            case .changed:
+                configuration.onChange(startedOpen, distance)
+            case .ended:
+                configuration.onFinish(startedOpen, distance, recognizer.velocity(in: gestureWindow).x)
+            case .cancelled, .failed:
+                configuration.onCancel()
+            default:
+                break
+            }
         }
     }
 }

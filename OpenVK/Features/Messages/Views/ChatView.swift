@@ -47,16 +47,30 @@ struct RecentStickerStore {
     }
 }
 
-private struct ChatOverlayHeightPreference: PreferenceKey {
-    static var defaultValue: [String: CGFloat] = [:]
+private enum ChatRowMetrics {
+    static let horizontalPadding: CGFloat = 12
+    static let avatarSize: CGFloat = 38
+    static let avatarGutter = avatarSize + 6
+}
 
-    static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, height in height })
+private struct ChatHeaderHeightPreference: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
 struct ChatView: View {
     let conversation: Conversation
+    private let showsBackButton: Bool
+    private let isConversationVisible: Bool
+    private let onBack: (() -> Void)?
+    private let reservesSidebarButtonSpace: Bool
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.tabletPlayerCoversContent) private var playerCoversContent
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var viewModel: ChatViewModel
     @ObservedObject private var longPoll = LongPollService.shared
@@ -76,7 +90,8 @@ struct ChatView: View {
     @State private var openDeviceMediaAfterDismissal = false
     @State private var selectedPhotos: [PendingChatPhoto] = []
     @State private var selectedRemoteAttachments: [ChatAttachmentChoice] = []
-    @State private var overlayHeights: [String: CGFloat] = [:]
+    @State private var headerHeight: CGFloat = 0
+    @State private var isOnScreen = false
     @FocusState private var isComposerFocused: Bool
     @Binding var selectedMedia: Attachment?
     @Binding var owningPost: Post?
@@ -85,9 +100,17 @@ struct ChatView: View {
         conversation: Conversation,
         viewModel: ChatViewModel? = nil,
         selectedMedia: Binding<Attachment?> = .constant(nil),
-        owningPost: Binding<Post?> = .constant(nil)
+        owningPost: Binding<Post?> = .constant(nil),
+        showsBackButton: Bool = true,
+        isConversationVisible: Bool = true,
+        reservesSidebarButtonSpace: Bool = false,
+        onBack: (() -> Void)? = nil
     ) {
         self.conversation = conversation
+        self.showsBackButton = showsBackButton
+        self.isConversationVisible = isConversationVisible
+        self.onBack = onBack
+        self.reservesSidebarButtonSpace = reservesSidebarButtonSpace
         _viewModel = StateObject(wrappedValue: viewModel ?? ChatViewModel(conversation: conversation))
         _selectedMedia = selectedMedia
         _owningPost = owningPost
@@ -165,19 +188,25 @@ struct ChatView: View {
 
     private var chatNavigation: some View {
         chatLifecycle
-            .navigationBarTitleDisplayMode(.inline)
-            .chatNavigationBarBackground()
+            .navigationBarHidden(true)
             .chatTabBarHidden()
-            .chatTitleToolbar {
-                chatToolbarTitle
-            }
-            .task {
-                viewModel.load()
-                viewModel.startListening()
-            }
+            .task { viewModel.open() }
             .background(profileNavigationLink)
             .background(chatInfoNavigationLink)
             .background(wallPostNavigationLink)
+    }
+
+    private var isPhone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+
+    private var mayReportVisibleMessages: Bool {
+        isOnScreen && isConversationVisible && !playerCoversContent && scenePhase == .active
+            && !showsChatInfo && profileToShow == nil && selectedWallPost == nil
+            && selectedVideo == nil && selectedMedia == nil && !showsAttachmentPicker && !showsPhotoPicker
+    }
+
+    private func goBack() {
+        dismissChatKeyboard()
+        if let onBack { onBack() } else { dismiss() }
     }
 
     private var chatLifecycle: some View {
@@ -188,19 +217,23 @@ struct ChatView: View {
             }
             .onChange(of: text) { viewModel.sendTyping(for: $0) }
             .onAppear {
-                AudioPlayerService.shared.isExpanded = false
-                AudioPlayerService.shared.isOverlayHidden = true
+                isOnScreen = true
+                if isPhone {
+                    AudioPlayerService.shared.isExpanded = false
+                    AudioPlayerService.shared.isOverlayHidden = true
+                }
                 if let userID = AuthService.shared.currentUser?.uid {
                     recentStickers = RecentStickerStore().load(userID: userID)
                 }
-                if #unavailable(iOS 16.0) {
+                if isPhone, #unavailable(iOS 16.0) {
                     LegacyChatTabBarHider.setTabBarHidden(true)
                 }
             }
             .onDisappear {
-                AudioPlayerService.shared.isOverlayHidden = false
+                isOnScreen = false
+                if isPhone { AudioPlayerService.shared.isOverlayHidden = false }
                 viewModel.cacheCurrentPosition()
-                if #unavailable(iOS 16.0) {
+                if isPhone, #unavailable(iOS 16.0) {
                     LegacyChatTabBarHider.setTabBarHidden(false)
                 }
             }
@@ -214,87 +247,130 @@ struct ChatView: View {
 
     private var chatLayout: some View {
         GeometryReader { geometry in
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) {
-                modernChatLayout(geometry)
-            } else {
-                legacyChatLayout(width: geometry.size.width)
+            let safeTop = geometry.safeAreaInsets.top
+            VStack(spacing: 0) {
+                ZStack(alignment: .top) {
+                    tableMessageHistory(viewportWidth: geometry.size.width, topInset: headerHeight + 10)
+                    chatHeader(safeTop: safeTop)
+                }
+                .frame(maxHeight: .infinity)
+                composerArea(maxHeight: geometry.size.height / 2)
             }
-            #else
-            legacyChatLayout(width: geometry.size.width)
-            #endif
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+            .overlay(alignment: .leading) {
+                if onBack != nil && showsBackButton && !isPhone {
+                    Color.clear.frame(width: 16)
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 16).onEnded { value in
+                            if value.translation.width > 60,
+                               value.translation.width > abs(value.translation.height) * 1.5 {
+                                goBack()
+                            }
+                        })
+                        .padding(.leading, reservesSidebarButtonSpace ? tabletMenuGestureWidth : 0)
+                        .accessibilityHidden(true)
+                }
+            }
+            .onPreferenceChange(ChatHeaderHeightPreference.self) { headerHeight = $0 }
         }
     }
 
-    private func legacyChatLayout(width: CGFloat) -> some View {
-        tableMessageHistory(viewportWidth: width)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                pinnedMessageBanner
+    @ViewBuilder
+    private func composerArea(maxHeight: CGFloat) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            modernComposerArea(maxHeight: maxHeight)
+        } else {
+            legacyComposerArea
+        }
+        #else
+        legacyComposerArea
+        #endif
+    }
+
+    @ViewBuilder
+    private var legacyComposerArea: some View {
+        if viewModel.canSendMessages {
+            legacyMessageComposer
+        } else {
+            Text("Вы больше не можете отправлять сообщения")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 12)
+        }
+    }
+
+    private func chatHeader(safeTop: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                chatHeaderControls(isGlass: true)
+            } else {
+                chatHeaderControls(isGlass: false)
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if viewModel.canSendMessages {
-                    legacyMessageComposer
-                } else {
-                    Text("Вы больше не можете отправлять сообщения")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 12)
-                }
+            #else
+            chatHeaderControls(isGlass: false)
+            #endif
+            pinnedMessageBanner
+        }
+        .background {
+            GeometryReader { header in
+                Color.clear.preference(key: ChatHeaderHeightPreference.self, value: header.size.height)
             }
+        }
+        .background(alignment: .top) {
+            if !usesGlassHeader || reduceTransparency {
+                chatHeaderBackdrop(height: safeTop + headerHeight + 24)
+                    .offset(y: -safeTop)
+                    .ignoresSafeArea(.container, edges: .top)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private var usesGlassHeader: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+        #endif
+        return false
+    }
+
+    private func chatHeaderBackdrop(height: CGFloat) -> some View {
+        let backdrop = Rectangle().fill(.regularMaterial)
+        let fadeStart = max(0, 1 - 28 / max(1, height))
+        return Group {
+            if reduceTransparency {
+                Rectangle().fill(Color(.systemBackground))
+            } else {
+                backdrop
+            }
+        }
+        .frame(height: height)
+        .mask(LinearGradient(stops: [
+            .init(color: .black, location: 0),
+            .init(color: .black, location: reduceTransparency ? fadeStart : max(0, fadeStart - 0.20)),
+            .init(color: .clear, location: 1)
+        ], startPoint: .top, endPoint: .bottom))
     }
 
     #if compiler(>=6.2)
     @available(iOS 26.0, *)
-    private func modernChatLayout(_ geometry: GeometryProxy) -> some View {
-        ZStack(alignment: .bottom) {
-            tableMessageHistory(
-                viewportWidth: geometry.size.width,
-                showsJumpButton: false,
-                topInset: geometry.safeAreaInsets.top + (overlayHeights["pin"] ?? 0) + 10,
-                bottomInset: min(geometry.safeAreaInsets.bottom, UIApplication.shared.firstKeyWindow?.safeAreaInsets.bottom ?? 0) + (overlayHeights["composer"] ?? 60) + 8
-            )
-            .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
-            .ignoresSafeArea(.container, edges: [.top, .bottom])
-
-            Group {
-                if viewModel.canSendMessages {
-                    messageComposer(maxHeight: geometry.size.height / 2)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
-                } else {
-                    Text("Вы больше не можете отправлять сообщения")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(12)
-                        .glassEffect(.regular, in: Capsule())
-                        .padding(.bottom, 8)
-                }
-            }
-            .background {
-                GeometryReader { composer in
-                    Color.clear.preference(key: ChatOverlayHeightPreference.self,
-                                           value: ["composer": composer.size.height])
-                }
-            }
+    @ViewBuilder
+    private func modernComposerArea(maxHeight: CGFloat) -> some View {
+        if viewModel.canSendMessages {
+            messageComposer(maxHeight: maxHeight)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+        } else {
+            Text("Вы больше не можете отправлять сообщения")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(12)
+                .glassEffect(.regular, in: Capsule())
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity)
         }
-        .frame(width: geometry.size.width, height: geometry.size.height)
-        .overlay(alignment: .top) {
-            pinnedMessageBanner
-                .background {
-                    GeometryReader { banner in
-                        Color.clear.preference(key: ChatOverlayHeightPreference.self,
-                                               value: ["pin": banner.size.height])
-                    }
-                }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if !viewModel.isNearBottom {
-                jumpToLatestButton
-                    .padding(.trailing, 16)
-                    .padding(.bottom, (overlayHeights["composer"] ?? 60) + 12)
-            }
-        }
-        .onPreferenceChange(ChatOverlayHeightPreference.self) { overlayHeights = $0 }
     }
 
     #endif
@@ -331,74 +407,113 @@ struct ChatView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .chatPinnedBannerSurface()
+                .background {
+                    if !usesGlassHeader || reduceTransparency {
+                        Capsule().fill(Color(.secondarySystemBackground))
+                    }
+                }
+                .chatHeaderSurface(isGlass: usesGlassHeader, reduceTransparency: reduceTransparency, in: Capsule())
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Перейти к закреплённому сообщению")
         }
     }
 
-    private var chatToolbarTitle: some View {
-        Button {
-            dismissChatKeyboard()
-            showsChatInfo = true
-        } label: {
-            chatTitle
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(conversation.isChat ? "Информация о беседе" : "Информация о переписке")
-        .chatToolbarCapsule(animationToken: toolbarCapsuleAnimationToken)
+    private func showChatInfo() {
+        dismissChatKeyboard()
+        showsChatInfo = true
     }
 
-    private var chatTitle: some View {
+    private func chatHeaderControls(isGlass: Bool) -> some View {
         HStack(spacing: 8) {
-            Avatar(
-                user: conversation.peer,
-                size: 28,
-                placeholderImageName: conversation.isChat ? "chat_default_100" : nil,
-                isChat: conversation.isChat
-            )
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                    Text(conversation.peer.displayName)
-                        .font(.system(size: 16, weight: .semibold))
-                        .lineLimit(1)
-                    if !conversation.isChat {
-                        if conversation.peer.isOfficial == true {
-                            Image(systemName: "checkmark.seal.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(Color.appAccent)
-                                .accessibilityLabel("Подтверждённый аккаунт")
-                        }
-                        SupporterBadgeView(screenName: conversation.peer.username, size: 14)
+            Group {
+                if showsBackButton {
+                    Button(action: goBack) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                            .chatHeaderSurface(isGlass: isGlass, reduceTransparency: reduceTransparency, in: Circle())
                     }
-                }
-                if let status = longPoll.connectionState.chatSubtitle {
-                    Text(status)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if let typing = viewModel.typingText {
-                    TypingStatusView(text: typing)
-                } else if conversation.isChat, let count = conversation.chatMemberCount {
-                    Text("\(count) \(memberCountWord(count))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } else if let presence = viewModel.peerPresenceText {
-                    HStack(spacing: 4) {
-                        Text(presence)
-                            .lineLimit(1)
-                        if let symbol = onlineDeviceSymbol {
-                            Image(systemName: symbol)
-                                .accessibilityLabel("Устройство: \(conversation.peer.onlinePlatform ?? "неизвестно")")
-                        }
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(viewModel.isPeerOnline ? Color.appAccent : .secondary)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Назад")
+                } else {
+                    Color.clear.frame(width: 44, height: 44)
+                        .accessibilityHidden(true)
                 }
             }
+
+            Button(action: showChatInfo) {
+                chatHeaderTitle
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
+                    .chatHeaderSurface(isGlass: isGlass, reduceTransparency: reduceTransparency, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Открывает информацию о переписке")
+            .frame(maxWidth: .infinity)
+
+            Button(action: showChatInfo) {
+                Avatar(user: conversation.peer, size: 34,
+                       placeholderImageName: conversation.isChat ? "chat_default_100" : nil,
+                       isChat: conversation.isChat)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                    .chatHeaderSurface(isGlass: isGlass, reduceTransparency: reduceTransparency, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(conversation.isChat ? "Информация о беседе" : "Информация о переписке")
         }
-        .contentShape(Rectangle())
+        .padding(.leading, reservesSidebarButtonSpace ? tabletMenuButtonWidth + 6 : 12)
+        .padding(.trailing, 12)
+        .padding(.vertical, 4)
+    }
+
+    private var chatHeaderTitle: some View {
+        VStack(alignment: .center, spacing: 1) {
+            HStack(spacing: 4) {
+                Text(conversation.peer.displayName)
+                    .font(.system(size: 16, weight: .semibold))
+                    .lineLimit(1)
+                if !conversation.isChat {
+                    if conversation.peer.isOfficial == true {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.appAccent)
+                            .accessibilityLabel("Подтверждённый аккаунт")
+                    }
+                    SupporterBadgeView(screenName: conversation.peer.username, size: 14)
+                }
+            }
+            if let status = longPoll.connectionState.chatSubtitle {
+                Text(status)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else if let typing = viewModel.typingText {
+                TypingStatusView(text: typing)
+            } else if conversation.isChat, let count = conversation.chatMemberCount {
+                Text("\(count) \(memberCountWord(count))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else if let presence = viewModel.peerPresenceText {
+                HStack(spacing: 4) {
+                    Text(presence)
+                        .lineLimit(1)
+                    if let symbol = onlineDeviceSymbol {
+                        Image(systemName: symbol)
+                            .accessibilityLabel("Устройство: \(conversation.peer.onlinePlatform ?? "неизвестно")")
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(viewModel.isPeerOnline ? Color.appAccent : .secondary)
+            }
+        }
     }
 
     private var onlineDeviceSymbol: String? {
@@ -415,20 +530,6 @@ struct ChatView: View {
         return "cpu"
     }
 
-    private var toolbarCapsuleAnimationToken: String {
-        let subtitle: String
-        if let status = longPoll.connectionState.chatSubtitle {
-            subtitle = status
-        } else if let typing = viewModel.typingText {
-            subtitle = typing
-        } else if conversation.isChat, let count = conversation.chatMemberCount {
-            subtitle = "\(count) \(memberCountWord(count))"
-        } else {
-            subtitle = viewModel.peerPresenceText ?? ""
-        }
-        return "\(conversation.peer.displayName)|\(subtitle)"
-    }
-
     private func memberCountWord(_ count: Int) -> String {
         let lastTwo = count % 100
         let last = count % 10
@@ -440,7 +541,9 @@ struct ChatView: View {
 
     private func tableMessageHistory(viewportWidth: CGFloat, showsJumpButton: Bool = true, topInset: CGFloat = 10, bottomInset: CGFloat = 10) -> some View {
         ChatTableHistory(
+            isVisible: mayReportVisibleMessages,
             messages: viewModel.messages,
+            viewportWidth: viewportWidth,
             topInset: topInset,
             bottomInset: bottomInset,
             showsGroupAvatars: conversation.isChat,
@@ -484,7 +587,7 @@ struct ChatView: View {
                         onDelete: { messageToDelete = $0 }
                     )
                     .id(message.id)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, ChatRowMetrics.horizontalPadding)
                     .padding(.vertical, 1)
                 )
             },
@@ -525,7 +628,7 @@ struct ChatView: View {
 
     private var jumpToLatestButton: some View {
         Button {
-            viewModel.scrollToBottom(animated: true)
+            viewModel.scrollToBottom(animated: !reduceMotion)
         } label: {
             ZStack {
                 Image(systemName: "chevron.down")
@@ -557,6 +660,7 @@ struct ChatView: View {
                         selectedMedia: $selectedMedia,
                         owningPost: $owningPost
                     )
+                    .navigationBarHidden(false)
                 }
             },
             isActive: Binding(
@@ -571,7 +675,8 @@ struct ChatView: View {
 
     private var chatInfoNavigationLink: some View {
         NavigationLink(
-            destination: ChatInfoView(conversation: conversation, selectedMedia: $selectedMedia, owningPost: $owningPost),
+            destination: ChatInfoView(conversation: conversation, selectedMedia: $selectedMedia, owningPost: $owningPost)
+                .navigationBarHidden(false),
             isActive: $showsChatInfo
         ) {
             EmptyView()
@@ -589,6 +694,7 @@ struct ChatView: View {
                         selectedMedia: $selectedMedia,
                         owningPost: $owningPost
                     )
+                    .navigationBarHidden(false)
                 }
             },
             isActive: Binding(
@@ -989,8 +1095,13 @@ struct ChatView: View {
                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
-            Button(action: cancel) { Image(systemName: "xmark.circle.fill") }
-                .foregroundStyle(.secondary)
+            Button(action: cancel) {
+                Image(systemName: "xmark.circle.fill")
+                    .frame(minWidth: 32, minHeight: 32)
+                    .contentShape(Rectangle())
+            }
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("Отменить действие над сообщением")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -1061,7 +1172,9 @@ private final class ChatHistoryTableView: UITableView {
 }
 
 private struct ChatTableHistory: UIViewRepresentable {
+    let isVisible: Bool
     let messages: [ChatMessage]
+    let viewportWidth: CGFloat
     let topInset: CGFloat
     let bottomInset: CGFloat
     let showsGroupAvatars: Bool
@@ -1196,7 +1309,8 @@ private struct ChatTableHistory: UIViewRepresentable {
             let oldIDs = displayedMessages.map(\.id)
             let newIDs = next.map(\.id)
             let oldAnchor = visibleAnchor(in: table)
-            if abs(lastWidth - table.bounds.width) > 1 { measuredHeights.removeAll() }
+            let widthChanged = abs(lastWidth - parent.viewportWidth) > 0.5
+            if widthChanged { measuredHeights.removeAll() }
             for (old, updated) in zip(displayedMessages, next) where old.id == updated.id && old != updated {
                 measuredHeights.removeValue(forKey: old.id)
             }
@@ -1238,7 +1352,7 @@ private struct ChatTableHistory: UIViewRepresentable {
                 if let oldAnchor, let newIndex = next.firstIndex(where: { $0.id == oldAnchor.id }) {
                     restore(anchor: oldAnchor, at: newIndex, in: table)
                 }
-            } else if displayedMessages != next || abs(lastWidth - table.bounds.width) > 1 {
+            } else if displayedMessages != next || widthChanged {
                 displayedMessages = next
                 UIView.performWithoutAnimation {
                     refreshVisibleCells(in: table)
@@ -1250,7 +1364,7 @@ private struct ChatTableHistory: UIViewRepresentable {
                     }
                 }
             }
-            lastWidth = table.bounds.width
+            lastWidth = parent.viewportWidth
             if bottomInsetChanged && wasNearBottom && !displayedMessages.isEmpty {
                 table.layoutIfNeeded()
                 let bottom = max(-table.adjustedContentInset.top,
@@ -1300,7 +1414,7 @@ private struct ChatTableHistory: UIViewRepresentable {
                         )
                         host = UIHostingController(rootView: AnyView(
                             Button { [weak self] in self?.parent.onSenderTap(user) } label: {
-                                Avatar(user: user, size: 38)
+                                Avatar(user: user, size: ChatRowMetrics.avatarSize)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(user.displayName)
@@ -1316,7 +1430,10 @@ private struct ChatTableHistory: UIViewRepresentable {
                         }
                         senderAvatars[groupID] = host
                     }
-                    host.view.frame = CGRect(x: 12, y: max(top, min(bottom - 38, visibleBottom - 38)), width: 38, height: 38)
+                    let size = ChatRowMetrics.avatarSize
+                    host.view.frame = CGRect(x: ChatRowMetrics.horizontalPadding,
+                                             y: max(top, min(bottom, visibleBottom) - size),
+                                             width: size, height: size)
                     table.bringSubviewToFront(host.view)
                 }
             }
@@ -1396,7 +1513,7 @@ private struct ChatTableHistory: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard !suppressScrollCallbacks,
+            guard !suppressScrollCallbacks, parent.isVisible,
                   let table = tableView,
                   !displayedMessages.isEmpty else { return }
             updateSenderAvatars(in: table)
@@ -1440,11 +1557,12 @@ private struct ChatTableHistory: UIViewRepresentable {
         }
 
         private func reportVisiblePosition(in table: UITableView) {
-            guard !pendingVisibleReport else { return }
+            guard parent.isVisible, !pendingVisibleReport else { return }
             pendingVisibleReport = true
             DispatchQueue.main.async { [weak self, weak table] in
                 guard let self, let table else { return }
                 self.pendingVisibleReport = false
+                guard self.parent.isVisible, table.window != nil else { return }
                 let viewport = table.bounds.inset(by: table.adjustedContentInset)
                 let visibleRows = (table.indexPathsForVisibleRows ?? []).filter {
                     table.rectForRow(at: $0).intersects(viewport)
@@ -1735,22 +1853,17 @@ private struct StickerPickerArtwork: View {
 }
 
 extension View {
-    @ViewBuilder func chatTitleToolbar<Title: View>(@ViewBuilder title: @escaping () -> Title) -> some View {
+    @ViewBuilder fileprivate func chatHeaderSurface<S: Shape>(isGlass: Bool, reduceTransparency: Bool, in shape: S) -> some View {
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            self.toolbar {
-                ToolbarItem(placement: .principal) { title() }
-                    .sharedBackgroundVisibility(.hidden)
-            }
+        if #available(iOS 26.0, *), isGlass, !reduceTransparency {
+            self.glassEffect(.regular.interactive(), in: shape)
+        } else if isGlass {
+            self.background(Color(.secondarySystemBackground), in: shape)
         } else {
-            self.toolbar {
-                ToolbarItem(placement: .principal) { title() }
-            }
+            self
         }
         #else
-        self.toolbar {
-            ToolbarItem(placement: .principal) { title() }
-        }
+        self
         #endif
     }
 
@@ -1772,21 +1885,6 @@ extension View {
         #endif
     }
 
-    @ViewBuilder func chatPinnedBannerSurface() -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            self
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-        } else {
-            self.background(Color(.secondarySystemBackground))
-        }
-        #else
-        self.background(Color(.secondarySystemBackground))
-        #endif
-    }
-
     @ViewBuilder func chatJumpButtonGlass() -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
@@ -1797,43 +1895,6 @@ extension View {
         #else
         self.background(.thinMaterial, in: Circle())
         #endif
-    }
-
-    @ViewBuilder func chatToolbarCapsule(animationToken: String) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            self
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .glassEffect(.regular.interactive(), in: Capsule())
-                .animation(.spring(response: 0.32, dampingFraction: 0.8), value: animationToken)
-        } else {
-            self
-        }
-        #else
-        self
-        #endif
-    }
-
-    @ViewBuilder func chatNavigationBarBackground() -> some View {
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            if #available(iOS 16.0, *) {
-                // The split-chat navbar must stay opaque; hiding the toolbar
-                // background exposed the chat wallpaper in some conversations.
-                self.toolbarBackground(Color(.secondarySystemBackground), for: .navigationBar)
-                    .toolbarBackground(.visible, for: .navigationBar)
-            } else {
-                self
-            }
-        } else if #available(iOS 26.0, *) {
-            self.toolbarBackgroundVisibility(.hidden, for: .navigationBar)
-        } else if #available(iOS 18.0, *) {
-            self.toolbarBackgroundVisibility(.hidden, for: .navigationBar)
-        } else if #available(iOS 16.0, *) {
-            self.toolbarBackground(.hidden, for: .navigationBar)
-        } else {
-            self
-        }
     }
 
     @ViewBuilder func chatTabBarHidden() -> some View {
@@ -1966,13 +2027,13 @@ private struct TypingStatusView: View {
 }
 
 private struct ChatMentionText: View {
-    let text: String
+    let text: AttributedString
     let isOutgoing: Bool
     let isDeleted: Bool
     let onMentionTap: (String) -> Void
 
     var body: some View {
-        Text(attributedText)
+        Text(text)
             .font(.body)
             .fixedSize(horizontal: false, vertical: true)
             .foregroundStyle(isOutgoing ? .white : (isDeleted ? .secondary : .primary))
@@ -1985,7 +2046,7 @@ private struct ChatMentionText: View {
             })
     }
 
-    private var attributedText: AttributedString {
+    static func format(_ text: String, isOutgoing: Bool, isDeleted: Bool) -> AttributedString {
         guard !isDeleted,
               let expression = try? NSRegularExpression(
                 pattern: "\\[([^\\]|]+)\\|([^\\]]+)\\]|@([A-Za-zА-Яа-яЁё0-9_]+)"
@@ -2059,10 +2120,7 @@ private struct MessageBubble: View {
                 HStack(alignment: .bottom, spacing: 0) {
                     if message.isOutgoing { Spacer(minLength: 0) }
                     if !message.isOutgoing && isChat {
-                        // Fixed avatar gutter on every incoming chat row:
-                        // 38 pt avatar + 6 pt gap, whether its image is shown
-                        // here or floated over the sender's message group.
-                        Color.clear.frame(width: 44, height: 38)
+                        Color.clear.frame(width: ChatRowMetrics.avatarGutter, height: ChatRowMetrics.avatarSize)
                     }
                     messageContent
                     .contextMenu {
@@ -2350,7 +2408,7 @@ private struct MessageBubble: View {
             }
 
             if !message.text.isEmpty {
-                messageTextWithMetadata(width: photoBubbleWidth - 26)
+                photoMessageTextAndMetadata
             } else {
                 HStack {
                     Spacer()
@@ -2512,7 +2570,10 @@ private struct MessageBubble: View {
     }
 
     private var bubble: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let text = formattedMessageText
+        let width = bubbleContentWidth(for: text)
+
+        return VStack(alignment: .leading, spacing: 3) {
             if isChat, !message.isOutgoing, showsSenderDetails, let senderName = message.senderName {
                 Button {
                     onProfileTap(sender)
@@ -2528,13 +2589,12 @@ private struct MessageBubble: View {
                 Button {
                     onReplyTap(reply)
                 } label: {
-                    replyPreview(reply, width: bubbleContentWidth)
+                    replyPreview(reply, width: width)
                 }
                 .buttonStyle(.plain)
             }
 
-            messageTextAndMetadata
-                .frame(width: bubbleContentWidth > 0 ? bubbleContentWidth : nil, alignment: .leading)
+            messageTextWithMetadata(text, width: width)
         }
         .foregroundStyle(message.isOutgoing ? .white : .primary)
         .padding(.horizontal, 13)
@@ -2542,11 +2602,10 @@ private struct MessageBubble: View {
         .background(attachmentBubbleColor, in: attachmentBubbleShape)
     }
 
-    private var bubbleContentWidth: CGFloat {
-        let text = message.isDeleted ? "Сообщение удалено" : message.text
-        let textWidth = text.components(separatedBy: .newlines)
-            .map { ($0 as NSString).size(withAttributes: [.font: UIFont.preferredFont(forTextStyle: .body)]).width }
-            .max() ?? 0
+    private func bubbleContentWidth(for text: AttributedString) -> CGFloat {
+        let lines = String(text.characters).components(separatedBy: .newlines)
+        let textWidth = lines.map(measuredMessageTextWidth).max() ?? 0
+        let contentWidth = lines.count == 1 ? inlineMessageWidth(textWidth: textWidth) : max(textWidth, metadataSlotWidth)
         let replyWidth: CGFloat
         if let reply = message.reply {
             let font = UIFont.systemFont(ofSize: 12)
@@ -2557,12 +2616,11 @@ private struct MessageBubble: View {
         } else {
             replyWidth = 0
         }
-        return min(maximumBubbleContentWidth, ceil(max(textWidth + metadataSlotWidth + 4, replyWidth)))
+        return min(maximumBubbleContentWidth, ceil(max(contentWidth, replyWidth)))
     }
 
     private var maximumBubbleContentWidth: CGFloat {
-        let reservedWidth: CGFloat = message.isOutgoing ? 72 : (isChat ? 116 : 72)
-        return max(0, min(viewportWidth - reservedWidth - 26, 300))
+        max(1, min(viewportWidth - reservedRowWidth - 26, 300))
     }
 
     private func replyPreview(_ reply: ChatReply, width: CGFloat) -> some View {
@@ -2586,54 +2644,55 @@ private struct MessageBubble: View {
         }
     }
 
+    private var formattedMessageText: AttributedString {
+        ChatMentionText.format(message.isDeleted ? "Сообщение удалено" : message.text,
+                               isOutgoing: message.isOutgoing, isDeleted: message.isDeleted)
+    }
+
     private var messageText: some View {
-        ChatMentionText(
-            text: message.isDeleted ? "Сообщение удалено" : message.text,
-            isOutgoing: message.isOutgoing,
-            isDeleted: message.isDeleted,
-            onMentionTap: onMentionTap
-        )
+        messageTextView(formattedMessageText)
+    }
+
+    private func messageTextView(_ text: AttributedString) -> some View {
+        ChatMentionText(text: text, isOutgoing: message.isOutgoing,
+                        isDeleted: message.isDeleted, onMentionTap: onMentionTap)
     }
 
     private var photoMessageTextAndMetadata: some View {
-        messageTextWithMetadata(width: photoBubbleWidth - 26)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        messageTextWithMetadata(formattedMessageText, width: photoBubbleWidth - 26)
     }
 
-    private var messageTextAndMetadata: some View {
-        messageTextWithMetadata(width: bubbleContentWidth)
+    private let metadataSpacing: CGFloat = 4
+
+    private func measuredMessageTextWidth(_ text: String) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: UIFont.preferredFont(forTextStyle: .body)]).width
     }
 
-    // A timestamp may share the line with a short message. For wrapped or
-    // nearly full-width text, use a real trailing row instead of drawing on
-    // top of glyphs (invisible spaces were not a reliable layout reservation).
+    private func inlineMessageWidth(textWidth: CGFloat) -> CGFloat {
+        ceil(textWidth) + metadataSpacing + metadataSlotWidth
+    }
+
     @ViewBuilder
-    private func messageTextWithMetadata(width: CGFloat) -> some View {
-        if metadataFitsOnOneLine(width: width) {
-            HStack(alignment: .lastTextBaseline, spacing: 4) {
+    private func messageTextWithMetadata(_ text: AttributedString, width: CGFloat) -> some View {
+        let plainText = String(text.characters)
+        let messageText = messageTextView(text)
+        let availableWidth = max(1, width)
+
+        if plainText.rangeOfCharacter(from: .newlines) == nil,
+           inlineMessageWidth(textWidth: measuredMessageTextWidth(plainText)) <= availableWidth {
+            HStack(alignment: .lastTextBaseline, spacing: 0) {
                 messageText
-                Spacer(minLength: 0)
+                Spacer(minLength: metadataSpacing)
                 messageMetadata
             }
-            .frame(width: max(1, width), alignment: .leading)
+            .frame(width: availableWidth, alignment: .leading)
         } else {
             VStack(alignment: .leading, spacing: 2) {
                 messageText
-                HStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    messageMetadata
-                }
+                messageMetadata.frame(maxWidth: .infinity, alignment: .trailing)
             }
-            .frame(width: max(1, width), alignment: .leading)
+            .frame(width: availableWidth, alignment: .leading)
         }
-    }
-
-    private func metadataFitsOnOneLine(width: CGFloat) -> Bool {
-        let value = message.isDeleted ? "Сообщение удалено" : message.text
-        guard !value.contains("\n") else { return false }
-        let font = UIFont.preferredFont(forTextStyle: .body)
-        let textWidth = (value as NSString).size(withAttributes: [.font: font]).width
-        return textWidth + metadataSlotWidth + 22 < max(1, width)
     }
 
     private var displayTime: String {
@@ -2642,11 +2701,10 @@ private struct MessageBubble: View {
 
     private var metadataSlotWidth: CGFloat {
         let font = UIFont.systemFont(ofSize: 10)
-        let title = (message.isEdited ? "ред. " : "") + displayTime
-        let titleWidth = (title as NSString).size(withAttributes: [.font: font]).width
-        // A read receipt is 18 pt wide; the HStack has 4 pt spacing.
-        let statusWidth: CGFloat = message.deliveryStatus == nil ? 0 : 22
-        return ceil(titleWidth + statusWidth + 4)
+        let timeWidth = ceil((displayTime as NSString).size(withAttributes: [.font: font]).width)
+        let editWidth = message.isEdited ? ceil(("ред." as NSString).size(withAttributes: [.font: font]).width) + metadataSpacing : 0
+        let statusWidth: CGFloat = message.deliveryStatus == nil ? 0 : 18 + metadataSpacing
+        return timeWidth + editWidth + statusWidth
     }
 
     private var timeLabel: some View {
@@ -2656,7 +2714,7 @@ private struct MessageBubble: View {
     }
 
     private var messageMetadata: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: metadataSpacing) {
             if message.isEdited {
                 Text("ред.")
                     .font(.system(size: 10))
@@ -2664,7 +2722,7 @@ private struct MessageBubble: View {
             }
             timeLabel
             if let status = message.deliveryStatus {
-                deliveryStatusLabel(status)
+                deliveryStatusLabel(status).frame(width: 18)
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -2723,9 +2781,13 @@ private struct MessageBubble: View {
         message.stickerURL != nil
     }
 
+    private var reservedRowWidth: CGFloat {
+        let avatarGutter = !message.isOutgoing && isChat ? ChatRowMetrics.avatarGutter : 0
+        return ChatRowMetrics.horizontalPadding * 2 + 48 + avatarGutter
+    }
+
     private var photoBubbleWidth: CGFloat {
-        let reservedWidth: CGFloat = message.isOutgoing ? 72 : (isChat ? 116 : 72)
-        return max(0, min(viewportWidth - reservedWidth, 300))
+        max(1, min(viewportWidth - reservedRowWidth, 300))
     }
 
     private var sender: User {

@@ -27,19 +27,7 @@ struct ProfileView: View {
         GeometryReader { geometry in
             ScrollView {
                 if UIDevice.current.userInterfaceIdiom == .pad {
-                    if #available(iOS 16.0, *) {
-                        // Switching AnyLayout preserves the content hierarchy
-                        // and media views instead of destroying both columns
-                        // on every rotation.
-                        adaptiveTabletProfile(availableWidth: geometry.size.width,
-                                              landscape: geometry.size.width > geometry.size.height)
-                    } else if geometry.size.width > geometry.size.height {
-                        tabletProfileContent(availableWidth: geometry.size.width)
-                    } else {
-                        compactProfileContent
-                            .frame(maxWidth: 600)
-                            .frame(maxWidth: .infinity)
-                    }
+                    tabletProfile(availableWidth: geometry.size.width)
                 } else {
                     compactProfileContent
                 }
@@ -96,59 +84,56 @@ struct ProfileView: View {
         )
     }
 
+    @ViewBuilder
+    private func tabletProfile(availableWidth: CGFloat) -> some View {
+        let contentWidth = max(0, availableWidth - 32)
+        let singleColumnWidth = min(600, contentWidth)
 
-    @available(iOS 16.0, *)
-    private func adaptiveTabletProfile(availableWidth: CGFloat, landscape: Bool) -> some View {
-        let horizontalSpace = max(1, availableWidth - 32)
-        let portraitWidth = min(600, horizontalSpace)
-        let columnWidth = min(330, max(270, horizontalSpace * 0.30))
-        let wallWidth = min(720, max(1, horizontalSpace - columnWidth - 18))
-        let layout = AnyLayout(landscape
-            ? AnyLayout(HStackLayout(alignment: .top, spacing: 18))
-            : AnyLayout(VStackLayout(spacing: 0)))
+        if #available(iOS 16.0, *) {
+            let usesColumns = contentWidth >= 788
+            let headerWidth = min(330, max(270, contentWidth * 0.30))
+            let wallWidth = min(720, contentWidth - headerWidth - 18)
+            let layout = usesColumns
+                ? AnyLayout(HStackLayout(alignment: .top, spacing: 18))
+                : AnyLayout(VStackLayout(spacing: 0))
 
-        return layout {
-            VStack(spacing: 0) {
-                ProfileHeaderView(
-                    user: viewModel.user,
-                    avatarRefreshToken: viewModel.avatarRefreshToken
-                )
-                if viewModel.user.accessStatus == .active {
-                    if !landscape { SectionSpacer() }
-                    ProfileInfoSection(user: viewModel.user, onTapDetails: {
-                        showDetailedInfo = true
-                    })
-                }
+            layout {
+                tabletProfileHeader
+                    .frame(width: usesColumns ? headerWidth : singleColumnWidth)
+                tabletProfileBody
+                    .frame(width: usesColumns ? wallWidth : singleColumnWidth)
             }
-            .frame(width: landscape ? columnWidth : portraitWidth)
-            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
-
-            VStack(spacing: 0) {
-                switch viewModel.user.accessStatus {
-                case .deleted, .banned, .blacklistedByThem, .blacklistedByMe, .privateProfile:
-                    ProfileStatusBanner(status: viewModel.user.accessStatus, user: viewModel.user)
-                case .active:
-                    if viewModel.photoCount > 0 {
-                        if !landscape { SectionSpacer() }
-                        ProfilePhotosSection(
-                            photos: viewModel.photos,
-                            photoCount: viewModel.photoCount,
-                            user: viewModel.user,
-                            selectedMedia: $selectedMedia,
-                            owningPost: $owningPost
-                        )
-                    }
-                    SectionSpacer()
-                    profileWallContent
-                }
-            }
-            .frame(width: landscape ? wallWidth : portraitWidth)
-            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
+            .frame(maxWidth: .infinity)
+            .padding(16)
+        } else {
+            // Keep the same view hierarchy when a legacy iPad changes size.
+            compactProfileContent
+                .frame(width: singleColumnWidth)
+                .frame(maxWidth: .infinity)
+                .padding(16)
         }
-        .frame(maxWidth: landscape ? 1090 : 600)
-        .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 16)
+    }
+
+    private var tabletProfileHeader: some View {
+        VStack(spacing: 0) {
+            ProfileHeaderView(user: viewModel.user, avatarRefreshToken: viewModel.avatarRefreshToken)
+            if viewModel.user.accessStatus == .active {
+                SectionSpacer()
+                ProfileInfoSection(user: viewModel.user) { showDetailedInfo = true }
+            }
+        }
+        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var tabletProfileBody: some View {
+        LazyVStack(spacing: 0) {
+            if viewModel.user.accessStatus == .active {
+                profilePhotosAndWall
+            } else {
+                ProfileStatusBanner(status: viewModel.user.accessStatus, user: viewModel.user)
+            }
+        }
+        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var compactProfileContent: some View {
@@ -166,51 +151,6 @@ struct ProfileView: View {
                 profileContent
             }
         }
-    }
-
-    @ViewBuilder
-    private func tabletProfileContent(availableWidth: CGFloat) -> some View {
-        let columnWidth = min(330, max(270, availableWidth * 0.30))
-        HStack(alignment: .top, spacing: 18) {
-            VStack(spacing: 0) {
-                ProfileHeaderView(
-                    user: viewModel.user,
-                    avatarRefreshToken: viewModel.avatarRefreshToken
-                )
-                if viewModel.user.accessStatus == .active {
-                    ProfileInfoSection(user: viewModel.user, onTapDetails: {
-                        showDetailedInfo = true
-                    })
-                }
-            }
-            .frame(width: columnWidth)
-            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
-
-            VStack(spacing: 0) {
-                switch viewModel.user.accessStatus {
-                case .deleted, .banned, .blacklistedByThem, .blacklistedByMe, .privateProfile:
-                    ProfileStatusBanner(status: viewModel.user.accessStatus, user: viewModel.user)
-                case .active:
-                    if viewModel.photoCount > 0 {
-                        ProfilePhotosSection(
-                            photos: viewModel.photos,
-                            photoCount: viewModel.photoCount,
-                            user: viewModel.user,
-                            selectedMedia: $selectedMedia,
-                            owningPost: $owningPost
-                        )
-                        SectionSpacer()
-                    }
-                    profileWallContent
-                }
-            }
-            .frame(maxWidth: 720)
-            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12))
-        }
-        .frame(maxWidth: 1090, alignment: .top)
-        .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 16)
     }
 
     private var profileWallContent: some View {
@@ -241,6 +181,11 @@ struct ProfileView: View {
             showDetailedInfo = true
         })
 
+        profilePhotosAndWall
+    }
+
+    @ViewBuilder
+    private var profilePhotosAndWall: some View {
         if viewModel.photoCount > 0 {
             SectionSpacer()
             ProfilePhotosSection(
