@@ -1,0 +1,87 @@
+name: Build OpenVK IPA (Xcode 26)
+on:
+  push:
+    branches: [release/ios-xcode26]
+permissions:
+  contents: read
+concurrency:
+  group: openvk-ipa-release
+  cancel-in-progress: true
+jobs:
+  ipa:
+    if: github.repository == 'IlyaBOT/mobile-ios'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select and verify Xcode 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          developer="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          choices = []
+          for app in Path('/Applications').glob('Xcode_26*.app'):
+              if re.fullmatch(r'Xcode_26(?:\.\d+)*\.app', app.name):
+                  version = tuple(map(int, app.stem.split('_')[1].split('.')))
+                  choices.append((version, app))
+          if not choices:
+              raise SystemExit('No stable Xcode 26 installation on runner')
+          print(max(choices)[1] / 'Contents' / 'Developer')
+          PY
+          )"
+          export DEVELOPER_DIR="$developer"
+          xcodebuild -version | tee "$RUNNER_TEMP/openvk-xcode.txt"
+          grep -Eq '^Xcode 26([.]|$)' "$RUNNER_TEMP/openvk-xcode.txt"
+          xcrun --sdk iphoneos --show-sdk-version | tee -a "$RUNNER_TEMP/openvk-xcode.txt"
+          grep -Eq '^26([.]|$)' "$RUNNER_TEMP/openvk-xcode.txt"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+      - name: Compile device app from source
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project OpenVK.xcodeproj -scheme OpenVK \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/OpenVKBuild" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            IPHONEOS_DEPLOYMENT_TARGET=15.5 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO build
+      - name: Verify and package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/OpenVKBuild/Build/Products/Release-iphoneos/OpenVK.app"
+          plist="$app/Info.plist"
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
+          minimum=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$plist")
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")
+          test "$minimum" = 15.5
+          test ! -e "$app/embedded.mobileprovision"
+          xcrun lipo -verify_arch arm64 "$app/$executable"
+          xcrun vtool -show-build "$app/$executable" | tee "$RUNNER_TEMP/openvk-build.txt"
+          grep -Eq '^[[:space:]]*sdk[[:space:]]+26([.]|$)' "$RUNNER_TEMP/openvk-build.txt"
+          xcrun otool -l "$app/$executable" | awk '$1=="cryptid" && $2!=0 { bad=1 } END { exit bad+0 }'
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" "$RUNNER_TEMP/openvk-dist"
+          ditto "$app" "$RUNNER_TEMP/ipa/Payload/OpenVK.app"
+          dist="$RUNNER_TEMP/openvk-dist"
+          ditto -c -k --keepParent "$RUNNER_TEMP/ipa/Payload" "$dist/OpenVK-iOS15.5-arm64-unsigned.ipa"
+          unzip -tq "$dist/OpenVK-iOS15.5-arm64-unsigned.ipa"
+          (
+            cd "$dist"
+            shasum -a 256 OpenVK-iOS15.5-arm64-unsigned.ipa > SHA256SUMS.txt
+          )
+          {
+            cat "$RUNNER_TEMP/openvk-xcode.txt" "$RUNNER_TEMP/openvk-build.txt"
+            printf 'Source: %s\nBundle ID: %s\nMinimum iOS: %s\n' "$GITHUB_SHA" "$bundle" "$minimum"
+          } > "$dist/BUILD-INFO.txt"
+      - name: Upload verified IPA
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: openvk-ios-ipa
+          path: ${{ runner.temp }}/openvk-dist/
+          if-no-files-found: error
+          retention-days: 7
