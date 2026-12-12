@@ -1,0 +1,98 @@
+name: Publish OpenVK iOS 26 preview 1
+on:
+  push:
+    branches: [release/publish-ios26-preview1]
+    paths: [.github/workflows/publish-ios26-preview1.yml]
+permissions: {}
+concurrency:
+  group: openvk-ios26-preview1-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'IlyaBOT/mobile-ios' && github.ref == 'refs/heads/release/publish-ios26-preview1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    env:
+      REPO: IlyaBOT/mobile-ios
+      RUN: '49007551896'
+      SOURCE: 54155d7f77fbc397474c99298265add5f44415b5
+      TAG: v0.2-ios26-preview.1
+      IPA: OpenVK-iOS15.5-arm64-unsigned.ipa
+    steps:
+      - name: Download and verify the exact CI artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run view "$RUN" -R "$REPO" --json headSha,headBranch,status,conclusion --jq '[.headSha,.headBranch,.status,.conclusion] | @tsv' > "$RUNNER_TEMP/run-info"
+          IFS=$'\t' read -r sha branch state result < "$RUNNER_TEMP/run-info"
+          test "$sha" = "$SOURCE"
+          test "$branch" = release/ios-xcode26
+          test "$state" = completed
+          test "$result" = success
+          gh api "repos/$REPO/actions/runs/$RUN/artifacts?name=openvk-ios-ipa" --jq '.artifacts | map(select(.id == 16631685146 and (.expired | not) and .digest == "sha256:318ec6b6127cc67a1575bf34380ff8d6c184acce08e6d6ad3522e9890f2b5ca4")) | length' | grep -Fx 1
+          mkdir "$RUNNER_TEMP/ipa-dist"
+          cd "$RUNNER_TEMP/ipa-dist"
+          gh run download "$RUN" -R "$REPO" -n openvk-ios-ipa -D .
+          grep -Eq '^[a-f0-9]{64}  OpenVK-iOS15\.5-arm64-unsigned\.ipa$' SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 1
+          sha256sum -c SHA256SUMS.txt
+          grep -Fx "Source: $SOURCE" BUILD-INFO.txt
+          grep -Fx "Minimum iOS: 15.5" BUILD-INFO.txt
+          grep -Fx "Xcode 26.6" BUILD-INFO.txt
+          unzip -tq "$IPA"
+          python3 - <<'PY'
+          import os, plistlib, struct, zipfile
+          with zipfile.ZipFile(os.environ["IPA"]) as z:
+              root = "Payload/OpenVK.app/"
+              names = z.namelist()
+              assert root + "embedded.mobileprovision" not in names
+              assert root + "_CodeSignature/CodeResources" not in names
+              info = plistlib.loads(z.read(root + "Info.plist"))
+              assert info["MinimumOSVersion"] == "15.5"
+              exe = z.read(root + info["CFBundleExecutable"])
+              magic, cpu, _, _, n, _, _, _ = struct.unpack_from("<8I", exe)
+              assert magic == 0xfeedfacf and cpu == 0x0100000c
+              pos = 32
+              versions = []
+              for _ in range(n):
+                  cmd, size = struct.unpack_from("<II", exe, pos)
+                  assert size >= 8 and pos + size <= len(exe)
+                  if cmd == 0x32:
+                      versions.append(struct.unpack_from("<III", exe, pos + 8))
+                  if cmd in (0x21, 0x2c):
+                      assert struct.unpack_from("<I", exe, pos + 16)[0] == 0
+                  pos += size
+              assert any(p == 2 and m == 0x0f0500 and s >> 16 == 26 for p, m, s in versions)
+          PY
+      - name: Publish the verified prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            echo "Existing release; will not overwrite it."
+            exit 1
+          fi
+          tag_count="$(gh api "repos/$REPO/git/matching-refs/tags/$TAG" --jq 'length')"
+          test "$tag_count" = 0
+          cd "$RUNNER_TEMP/ipa-dist"
+          cat > "$RUNNER_TEMP/openvk-release-notes.md" <<'NOTES'
+          Неофициальная предварительная сборка OpenVK из этого форка.
+
+          - На iPad: один экран мессенджера в портрете, две колонки в альбомной ориентации; боковое меню следует за жестом; мини-плеер не перекрывает поле ввода.
+          - В чате обновлена верхняя панель. Нативный Liquid Glass предусмотрен для iOS 26+, на более ранних версиях используется размытие.
+          - IPA для arm64, минимум iOS 15.5. Собран из исходников без шифрования App Store, подписи и профиля разработчика. Для установки нужна своя подпись либо совместимый установщик на уже джейлбрейкнутом устройстве. Установка именно этого IPA на устройстве не проверялась.
+
+          [Сборка GitHub Actions](https://github.com/IlyaBOT/mobile-ios/actions/runs/49007551896) · [Исходники](https://github.com/IlyaBOT/mobile-ios/tree/54155d7f77fbc397474c99298265add5f44415b5)
+          NOTES
+          gh release create "$TAG" "$IPA" SHA256SUMS.txt BUILD-INFO.txt -R "$REPO" \
+            --target "$SOURCE" --title 'OpenVK iOS 0.2: iPad и Liquid Glass' \
+            --prerelease --notes-file "$RUNNER_TEMP/openvk-release-notes.md"
+          gh api "repos/$REPO/git/ref/tags/$TAG" --jq .object.sha | grep -Fx "$SOURCE"
+          gh release view "$TAG" -R "$REPO" --json url,isPrerelease,isDraft,assets \
+            --jq 'select(.isPrerelease and (.isDraft | not) and ([.assets[].name] | sort) == ["BUILD-INFO.txt","OpenVK-iOS15.5-arm64-unsigned.ipa","SHA256SUMS.txt"]) | .url' \
+            | grep -F "/releases/tag/$TAG"
