@@ -906,9 +906,14 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func prefetchStickerMedia(for packs: [VKStickerPack]) {
-        let urls = packs.flatMap { pack in
-            [pack.coverURL] + (pack.stickers ?? []).compactMap(\.thumbnailURL)
-        }.compactMap { $0 }
+        let urls: [URL] = packs.flatMap { pack -> [URL] in
+            var urls: [URL] = []
+            if let coverURL = pack.coverURL {
+                urls.append(coverURL)
+            }
+            urls.append(contentsOf: (pack.stickers ?? []).compactMap(\.thumbnailURL))
+            return urls
+        }
         ImageCache.shared.prefetchPermanently(urls)
     }
 
