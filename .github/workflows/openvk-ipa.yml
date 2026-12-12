@@ -61,7 +61,7 @@ jobs:
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")
           test "$minimum" = 15.5
           test ! -e "$app/embedded.mobileprovision"
-          xcrun lipo -verify_arch arm64 "$app/$executable"
+          xcrun lipo "$app/$executable" -verify_arch arm64
           xcrun vtool -show-build "$app/$executable" | tee "$RUNNER_TEMP/openvk-build.txt"
           grep -Eq '^[[:space:]]*sdk[[:space:]]+26([.]|$)' "$RUNNER_TEMP/openvk-build.txt"
           xcrun otool -l "$app/$executable" | awk '$1=="cryptid" && $2!=0 { bad=1 } END { exit bad+0 }'
