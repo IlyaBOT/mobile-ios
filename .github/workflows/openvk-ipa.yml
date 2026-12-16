@@ -39,6 +39,48 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version | tee -a "$RUNNER_TEMP/openvk-xcode.txt"
           grep -Eq '^26([.]|$)' "$RUNNER_TEMP/openvk-xcode.txt"
           echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+      - name: Test incoming friend requests with mocked responses
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/friend-request-tests"
+          sources="$package/Sources/OpenVK"
+          tests="$package/Tests/OpenVKTests"
+          mkdir -p "$sources" "$tests"
+          cat > "$package/Package.swift" <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "OpenVKRequestTests", platforms: [.macOS(.v13)], targets: [
+              .target(name: "OpenVK"), .testTarget(name: "OpenVKTests", dependencies: ["OpenVK"])
+          ])
+          SWIFT
+          cp OpenVK/Core/Network/{APIClient,APIError}.swift "$sources/"
+          {
+            printf 'import Foundation\n'
+            sed -n '/^struct VKCountersResponse:/,/^}/p' OpenVK/Data/DTOs/VKAuthDTO.swift
+            awk '/^struct VKUserProfile:/ { copy=1 } /^struct VKPhotosResponse:/ { copy=0 } copy' OpenVK/Services/ProfileService.swift
+            sed -n '/^struct IncomingFriendRequestsState:/,$p' OpenVK/Services/AuthService.swift
+          } > "$sources/FriendRequests.swift"
+          cat > "$sources/Runtime.swift" <<'SWIFT'
+          import Foundation
+          final class AuthService { static let shared = AuthService(); var token: String?; func signOut() {} }
+          enum AppConfig { static let apiBaseURL = URL(string: "https://example.test/")! }
+          final class CacheService {
+              static let shared = CacheService()
+              func cache(data: Data, for key: String) {}
+              func cachedData(for key: String) -> Data? { nil }
+          }
+          final class ConnectionStatusService {
+              static let shared = ConnectionStatusService()
+              func recordServerSuccess() {}
+              func recordServerFailure() {}
+          }
+          SWIFT
+          {
+            printf 'import XCTest\n@testable import OpenVK\n'
+            sed -n '/^final class IncomingFriendRequestsTests:/,$p' OpenVKTests/OpenVKTests.swift
+          } > "$tests/IncomingFriendRequestsTests.swift"
+          swift test --package-path "$package"
       - name: Compile device app from source
         shell: bash
         run: |
