@@ -1134,88 +1134,107 @@ private final class AudioKeyboardObserver: ObservableObject {
     }
 }
 
-private struct TabBarAccessor: UIViewRepresentable {
-    @Binding var tabBarTopInset: CGFloat
+private struct PhonePlayerTabBarLayout: UIViewRepresentable {
+    @Binding var tabBarInset: CGFloat?
+    let playerTop: CGFloat?
 
-    func makeUIView(context: Context) -> TabBarTrackerView {
-        let view = TabBarTrackerView()
-        view.isUserInteractionEnabled = false
-        view.onUpdate = { topInset in
-            if abs(tabBarTopInset - topInset) > 0.5 {
-                DispatchQueue.main.async {
-                    tabBarTopInset = topInset
-                }
+    func makeUIView(context: Context) -> Tracker {
+        Tracker()
+    }
+
+    func updateUIView(_ uiView: Tracker, context: Context) {
+        uiView.onUpdate = { inset in
+            if tabBarInset != inset { tabBarInset = inset }
+        }
+        uiView.playerTop = playerTop
+        uiView.scheduleUpdate()
+    }
+
+    static func dismantleUIView(_ uiView: Tracker, coordinator: ()) {
+        uiView.clearPlayerInset()
+    }
+
+    final class Tracker: UIView {
+        var onUpdate: ((CGFloat?) -> Void)?
+        var playerTop: CGFloat?
+        private var updateScheduled = false
+        private var appliedInsets: [ObjectIdentifier: CGFloat] = [:]
+        private weak var tabController: UITabBarController?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            scheduleUpdate()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            scheduleUpdate()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            scheduleUpdate()
+        }
+
+        func scheduleUpdate() {
+            guard !updateScheduled else { return }
+            updateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                self?.updateScheduled = false
+                self?.updateLayout()
             }
         }
-        return view
-    }
 
-    func updateUIView(_ uiView: TabBarTrackerView, context: Context) {
-        uiView.isUserInteractionEnabled = false
-        uiView.onUpdate = { topInset in
-            if abs(tabBarTopInset - topInset) > 0.5 {
-                DispatchQueue.main.async {
-                    tabBarTopInset = topInset
-                }
+        func clearPlayerInset() {
+            for controller in tabController?.viewControllers ?? [] {
+                apply(0, to: controller)
             }
         }
-    }
-}
 
-private final class TabBarTrackerView: UIView {
-    var onUpdate: ((CGFloat) -> Void)?
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        isUserInteractionEnabled = false
-        backgroundColor = .clear
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        isUserInteractionEnabled = false
-        backgroundColor = .clear
-    }
-
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        return nil
-    }
-
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        return false
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        checkTabBar()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        checkTabBar()
-    }
-
-    private func checkTabBar() {
-        guard let window = self.window else { return }
-        if let bar = findTabBar(in: window), !bar.isHidden {
+        private func updateLayout() {
+            guard let window, let tabs = findTabs(in: window.rootViewController) else {
+                clearPlayerInset()
+                return
+            }
+            if tabController !== tabs { clearPlayerInset() }
+            tabController = tabs
+            let bar = tabs.tabBar
             let rect = bar.convert(bar.bounds, to: window)
-            if rect.height > 0 && rect.minY > 0 {
-                let inset = max(0, window.bounds.height - rect.minY)
-                onUpdate?(inset)
-            }
-        }
-    }
+            let barIsVisible = !bar.isHidden && rect.height > 0 && rect.minY > 0 && rect.minY < window.bounds.maxY
+            let inset = barIsVisible ? window.bounds.maxY - rect.minY : window.safeAreaInsets.bottom
+            onUpdate?(inset)
 
-    private func findTabBar(in view: UIView) -> UITabBar? {
-        if let bar = view as? UITabBar {
-            return bar
-        }
-        for sub in view.subviews {
-            if let found = findTabBar(in: sub) {
-                return found
+            for controller in tabs.viewControllers ?? [] where controller.isViewLoaded {
+                let previouslyApplied = appliedInsets[ObjectIdentifier(controller), default: 0]
+                guard let playerTop, controller.view.window === window else {
+                    apply(0, to: controller)
+                    continue
+                }
+                let safeFrame = controller.view.safeAreaLayoutGuide.layoutFrame
+                let originalBottom = controller.view.convert(safeFrame, to: window).maxY + previouslyApplied
+                apply(max(0, originalBottom - playerTop), to: controller)
             }
         }
-        return nil
+
+        private func apply(_ inset: CGFloat, to controller: UIViewController) {
+            let key = ObjectIdentifier(controller)
+            let prior = appliedInsets[key, default: 0]
+            guard abs(prior - inset) > 0.5 || (inset == 0 && prior > 0) else { return }
+            controller.additionalSafeAreaInsets.bottom += inset - prior
+            appliedInsets[key] = inset > 0 ? inset : nil
+        }
+
+        private func findTabs(in controller: UIViewController?) -> UITabBarController? {
+            if let tabs = controller as? UITabBarController { return tabs }
+            return controller?.children.lazy.compactMap { self.findTabs(in: $0) }.first
+        }
     }
 }
 
@@ -1296,61 +1315,56 @@ private var supportsGlassAudioPlayer: Bool {
 
 struct GlobalAudioPlayerOverlay: View {
     let bottomInset: CGFloat
+    let selectedTab: AppTab
     @ObservedObject private var player = AudioPlayerService.shared
     @StateObject private var keyboard = AudioKeyboardObserver()
     @State private var dragOffset: CGFloat = 0
-    @State private var measuredTabBarInset: CGFloat = 0
+    @State private var measuredTabBarInset: CGFloat?
 
     private let miniPlayerHeight: CGFloat = 52
     private let tabBarBaseHeight: CGFloat = 49
 
     var body: some View {
         GeometryReader { geometry in
-            if !player.isOverlayHidden, let track = player.currentTrack {
-                let globalFrame = geometry.frame(in: .global)
-                let keyboardOverlap = keyboard.endFrame.isNull
-                    ? CGFloat(0)
-                    : max(0, globalFrame.maxY - keyboard.endFrame.minY)
-                let effectiveTabBarInset: CGFloat = {
-                    if measuredTabBarInset > 0 { return measuredTabBarInset }
-                    let baseBarHeight: CGFloat = supportsGlassAudioPlayer ? 128 : tabBarBaseHeight
-                    return baseBarHeight + bottomInset
-                }()
-                let dockInset = keyboardOverlap > 0
-                    ? keyboardOverlap
-                    : effectiveTabBarInset
-                let floatGap: CGFloat = keyboardOverlap > 0 ? 0 : (supportsGlassAudioPlayer ? 8 : 0)
-                let collapsedOffset = max(
-                    0,
-                    geometry.size.height - dockInset - miniPlayerHeight - floatGap
-                )
-                let baseOffset = player.isExpanded ? 0 : collapsedOffset
-                let sheetOffset = min(collapsedOffset, max(0, baseOffset + dragOffset))
-                let expansionProgress = collapsedOffset > 0
-                    ? 1 - (sheetOffset / collapsedOffset)
-                    : 1
+            let globalFrame = geometry.frame(in: .global)
+            let keyboardOverlap = keyboard.endFrame.isNull
+                ? CGFloat(0)
+                : max(0, globalFrame.maxY - keyboard.endFrame.minY)
+            let tabBarInset = measuredTabBarInset ?? (tabBarBaseHeight + bottomInset)
+            let dockInset = max(keyboardOverlap, tabBarInset)
+            let floatGap: CGFloat = keyboardOverlap == 0 && supportsGlassAudioPlayer ? 8 : 0
+            let collapsedOffset = max(0, geometry.size.height - dockInset - miniPlayerHeight - floatGap)
+            let track = player.isOverlayHidden ? nil : player.currentTrack
 
-                AudioPlayerSheet(
-                    track: track,
-                    expansionProgress: expansionProgress,
-                    bottomInset: bottomInset,
-                    miniPlayerHeight: miniPlayerHeight,
-                    isIOS26: supportsGlassAudioPlayer,
-                    screenWidth: geometry.size.width,
-                    dragOffset: $dragOffset,
-                    collapsedOffset: collapsedOffset,
-                    onExpand: expandPlayer
+            ZStack(alignment: .top) {
+                PhonePlayerTabBarLayout(
+                    tabBarInset: $measuredTabBarInset,
+                    playerTop: track == nil ? nil : globalFrame.minY + collapsedOffset
                 )
-                .frame(width: geometry.size.width, height: geometry.size.height)
-                .offset(y: sheetOffset)
+                .id(selectedTab)
+                .allowsHitTesting(false)
+
+                if let track {
+                    let baseOffset = player.isExpanded ? 0 : collapsedOffset
+                    let sheetOffset = min(collapsedOffset, max(0, baseOffset + dragOffset))
+                    let expansionProgress = collapsedOffset > 0 ? 1 - (sheetOffset / collapsedOffset) : 1
+
+                    AudioPlayerSheet(
+                        track: track,
+                        expansionProgress: expansionProgress,
+                        bottomInset: bottomInset,
+                        miniPlayerHeight: miniPlayerHeight,
+                        isIOS26: supportsGlassAudioPlayer,
+                        screenWidth: geometry.size.width,
+                        dragOffset: $dragOffset,
+                        collapsedOffset: collapsedOffset,
+                        onExpand: expandPlayer
+                    )
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .offset(y: sheetOffset)
+                }
             }
         }
-        .overlay(
-            TabBarAccessor(tabBarTopInset: $measuredTabBarInset)
-                .frame(width: 0, height: 0)
-                .allowsHitTesting(false),
-            alignment: .bottomLeading
-        )
         .ignoresSafeArea()
         .allowsHitTesting(player.currentTrack != nil && !player.isOverlayHidden)
     }

@@ -71,7 +71,7 @@ struct MainTabView: View {
             }
 
             if UIDevice.current.userInterfaceIdiom != .pad, selectedMedia == nil {
-                GlobalAudioPlayerOverlay(bottomInset: bottomInset)
+                GlobalAudioPlayerOverlay(bottomInset: bottomInset, selectedTab: selectedTab)
                     .zIndex(200)
             }
         }
