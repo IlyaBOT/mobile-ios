@@ -65,15 +65,22 @@ final class APIClient: APIClientProtocol {
 
     static let shared = APIClient()
 
+    struct AccountContext: Equatable {
+        let baseURL: URL
+        let token: String
+    }
+
     private let session: URLSession
+    private let accountContext: AccountContext?
     let decoder: JSONDecoder
 
     private var baseURL: URL {
-        AppConfig.apiBaseURL
+        accountContext?.baseURL ?? AppConfig.apiBaseURL
     }
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .shared, accountContext: AccountContext? = nil) {
         self.session = session
+        self.accountContext = accountContext
         let dec = JSONDecoder()
         dec.keyDecodingStrategy = .convertFromSnakeCase
         self.decoder = dec
@@ -206,7 +213,7 @@ final class APIClient: APIClientProtocol {
         var components = URLComponents(url: url, resolvingAgainstBaseURL: true)
 
         var queryItems = [URLQueryItem(name: "v", value: "5.131")]
-        if let token = AuthService.shared.token {
+        if let token = accountContext?.token ?? AuthService.shared.token {
             queryItems.append(URLQueryItem(name: "access_token", value: token))
         }
         for (key, value) in parameters {
@@ -274,7 +281,13 @@ final class APIClient: APIClientProtocol {
                 return obj
             } else if let vkError = container.error {
                 if vkError.errorCode == 5 {
-                    await MainActor.run { AuthService.shared.signOut() }
+                    await MainActor.run {
+                        if let context = self.accountContext {
+                            guard AuthService.shared.token == context.token,
+                                  AppConfig.apiBaseURL == context.baseURL else { return }
+                        }
+                        AuthService.shared.signOut()
+                    }
                 }
                 throw APIError.vk(code: vkError.errorCode, message: vkError.errorMsg)
             }
@@ -305,7 +318,7 @@ final class APIClient: APIClientProtocol {
 
     #if DEBUG
     private func redactedForLogging(_ value: String) -> String {
-        guard let token = AuthService.shared.token, !token.isEmpty else { return value }
+        guard let token = accountContext?.token ?? AuthService.shared.token, !token.isEmpty else { return value }
         return value.replacingOccurrences(of: token, with: "<redacted>")
     }
     #endif

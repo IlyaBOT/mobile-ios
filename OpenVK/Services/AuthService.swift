@@ -26,9 +26,13 @@ final class AuthService: ObservableObject {
     @Published private(set) var currentUser: User?
     @Published private(set) var accounts: [AuthAccount] = []
 
-    @Published var friendsCount: Int = 0 {
-        didSet { updateAppIconBadge() }
+    @Published private(set) var friendRequests = IncomingFriendRequestsState() {
+        didSet {
+            if oldValue.count != friendRequests.count { updateAppIconBadge() }
+        }
     }
+    var friendsCount: Int { friendRequests.count ?? 0 }
+    private var friendRequestTask: Task<Void, Never>?
     @Published var notificationsCount: Int = 0 {
         didSet { updateAppIconBadge() }
     }
@@ -119,6 +123,7 @@ final class AuthService: ObservableObject {
     }
 
     func switchToAccount(_ account: AuthAccount) {
+        resetFriendRequests()
         AppConfig.currentInstanceOption = account.instanceOption
         AppConfig.customInstanceHost = account.customInstanceHost
 
@@ -156,6 +161,7 @@ final class AuthService: ObservableObject {
     }
 
     func signOutAll() {
+        resetFriendRequests()
         token = nil
         pendingToken = nil
         currentUser = nil
@@ -184,21 +190,98 @@ final class AuthService: ObservableObject {
     func fetchCounters() {
         guard isAuthenticated else { return }
 
+        Task { await refreshFriendRequests() }
         APIClient.shared.call(
             method: "account.getCounters",
-            parameters: [:],
+            parameters: ["filter": "notifications"],
             httpMethod: "GET",
             as: VKCountersResponse.self
         ) { [weak self] result in
             DispatchQueue.main.async {
                 switch result {
                 case .success(let response):
-                    self?.friendsCount = response.friends ?? 0
                     self?.notificationsCount = response.notifications ?? 0
                 case .failure(let error):
                     print("Failed to fetch counters: \(error.localizedDescription)")
                 }
             }
+        }
+    }
+
+    private var requestAccount: APIClient.AccountContext? {
+        guard isAuthenticated, let token else { return nil }
+        return APIClient.AccountContext(baseURL: AppConfig.apiBaseURL, token: token)
+    }
+
+    private func resetFriendRequests() {
+        friendRequestTask?.cancel()
+        friendRequestTask = nil
+        friendRequests = IncomingFriendRequestsState()
+    }
+
+    @MainActor
+    func refreshFriendRequests() async {
+        if let friendRequestTask {
+            await friendRequestTask.value
+            return
+        }
+        guard let account = requestAccount, friendRequests.actingOn == nil else { return }
+        let service = IncomingFriendRequestsAPI(client: APIClient(accountContext: account))
+        let task = Task { await loadFriendRequests(using: service, account: account) }
+        friendRequestTask = task
+        await task.value
+        if !task.isCancelled { friendRequestTask = nil }
+    }
+
+    @MainActor
+    func resolveFriendRequest(_ id: Int, action: FriendRequestAction) async throws {
+        if let friendRequestTask { await friendRequestTask.value }
+        guard let account = requestAccount, friendRequests.actingOn == nil,
+              friendRequests.rows?.contains(where: { $0.id == id }) == true else { return }
+        let service = IncomingFriendRequestsAPI(client: APIClient(accountContext: account))
+        friendRequests.actingOn = id
+        defer {
+            if requestAccount == account { friendRequests.actingOn = nil }
+        }
+        try await service.resolve(id, action: action)
+        guard requestAccount == account else { return }
+        friendRequests.rows?.removeAll { $0.id == id }
+        if let count = friendRequests.count, count > 0 { friendRequests.count = count - 1 }
+        await loadFriendRequests(using: service, account: account)
+    }
+
+    @MainActor
+    func mutualFriendsCount(with id: Int, for ownerID: Int) async -> Int? {
+        guard currentUser?.uid == ownerID, let account = requestAccount else { return nil }
+        let service = IncomingFriendRequestsAPI(client: APIClient(accountContext: account))
+        let count = try? await service.mutualCount(with: id)
+        return requestAccount == account ? count : nil
+    }
+
+    @MainActor
+    private func loadFriendRequests(using service: IncomingFriendRequestsAPI, account: APIClient.AccountContext) async {
+        friendRequests.isLoading = true
+        friendRequests.error = nil
+        defer {
+            if requestAccount == account && !Task.isCancelled { friendRequests.isLoading = false }
+        }
+        do {
+            let count = try await service.count()
+            guard requestAccount == account, !Task.isCancelled else { return }
+            do {
+                let rows = try await service.requests(expectedCount: count)
+                guard requestAccount == account, !Task.isCancelled else { return }
+                friendRequests.count = count
+                friendRequests.rows = rows
+            } catch {
+                guard requestAccount == account, !Task.isCancelled else { return }
+                friendRequests.count = count
+                friendRequests.rows = nil
+                throw error
+            }
+        } catch {
+            guard requestAccount == account, !Task.isCancelled else { return }
+            friendRequests.error = error.localizedDescription
         }
     }
 
@@ -405,6 +488,7 @@ final class AuthService: ObservableObject {
                             self.isAuthenticated = true
                             self.emailDraft = nil
                             self.passwordDraft = nil
+                            self.resetFriendRequests()
                             self.fetchCounters()
                             NotificationCenter.default.post(name: .openvkAccountDidChange, object: nil)
                             completion(.success(()))
@@ -511,5 +595,191 @@ final class AuthService: ObservableObject {
                 completion(.failure(error))
             }
         }.resume()
+    }
+}
+
+
+struct IncomingFriendRequestsState {
+    var count: Int?
+    var rows: [IncomingFriendRequest]?
+    var error: String?
+    var isLoading = false
+    var actingOn: Int?
+}
+
+struct IncomingFriendRequest: Identifiable {
+    let profile: VKUserProfile
+    let mutualCount: Int?
+
+    var id: Int { profile.id }
+}
+
+enum FriendRequestAction {
+    case accept
+    case decline
+}
+
+struct IncomingFriendRequestsAPI {
+    private struct MutualFriends: Decodable {
+        let commonCount: Int?
+        let commonFriends: [Int]?
+    }
+
+    private struct RequestItem: Decodable {
+        let id: Int
+        let profile: VKUserProfile?
+        let mutualCount: Int?
+
+        private enum CodingKeys: String, CodingKey { case id, userId, uid, mutual }
+        private struct Mutual: Decodable { let count: Int }
+
+        init(from decoder: Decoder) throws {
+            if let id = try? decoder.singleValueContainer().decode(Int.self) {
+                self.id = id
+                profile = nil
+                mutualCount = nil
+                return
+            }
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            if let id = try container.decodeIfPresent(Int.self, forKey: .id) {
+                self.id = id
+            } else if let id = try container.decodeIfPresent(Int.self, forKey: .userId) {
+                self.id = id
+            } else {
+                id = try container.decode(Int.self, forKey: .uid)
+            }
+            profile = try? VKUserProfile(from: decoder)
+            mutualCount = (try? container.decode(Mutual.self, forKey: .mutual))?.count
+        }
+    }
+
+    private struct RequestPage: Decodable {
+        let count: Int
+        let items: [RequestItem]
+    }
+
+    private struct Relationship: Decodable {
+        let userId: Int
+        let friendStatus: Int
+    }
+
+    private struct MutationResponse: Decodable {
+        let code: Int
+        let incomingRequestDeleted: Bool?
+
+        private enum CodingKeys: String, CodingKey { case success, inRequestDeleted }
+
+        init(from decoder: Decoder) throws {
+            if let code = try? decoder.singleValueContainer().decode(Int.self) {
+                self.code = code
+                incomingRequestDeleted = nil
+            } else {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                code = try container.decode(Int.self, forKey: .success)
+                incomingRequestDeleted = try container.decodeIfPresent(Int.self, forKey: .inRequestDeleted).map { $0 == 1 }
+            }
+        }
+    }
+
+    enum Failure: LocalizedError {
+        case inconsistentList
+        case requestChanged
+        case declineUnavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .inconsistentList: return "Сервер вернул список подписчиков, который не совпадает с числом входящих заявок."
+            case .requestChanged: return "Заявка изменилась на сервере. Обновите список."
+            case .declineUnavailable: return "Сервер не поддерживает отклонение этой заявки через API. Откройте заявки на сайте."
+            }
+        }
+    }
+
+    let client: APIClientProtocol
+    private let fields = "first_name,last_name,screen_name,photo_100,photo_200,friend_status"
+    private let pageSize = 100
+
+    func count() async throws -> Int {
+        let counters = try await client.call(method: "account.getCounters", parameters: ["filter": "friends"], httpMethod: "GET", as: VKCountersResponse.self)
+        guard let count = counters.friends, count >= 0 else { throw APIError.invalidResponse }
+        return count
+    }
+
+    func requests(expectedCount: Int) async throws -> [IncomingFriendRequest] {
+        let first = try await requestPage(offset: 0)
+        guard first.count >= expectedCount, first.count >= first.items.count else { throw Failure.inconsistentList }
+        // OpenVK's followers endpoint also includes rejected requests. The server's
+        // pending counter can confirm an empty list even when followers remain.
+        guard expectedCount > 0 else { return [] }
+        guard first.count == expectedCount, !first.items.isEmpty else { throw Failure.inconsistentList }
+
+        var items = first.items
+        var ids = Set(items.map(\.id))
+        var pageNumber = 1
+        var usesItemOffset = false
+        while items.count < expectedCount {
+            try Task.checkCancellation()
+            var page = try await requestPage(offset: usesItemOffset ? items.count : pageNumber)
+            if !usesItemOffset && page.items.contains(where: { ids.contains($0.id) }) {
+                usesItemOffset = true
+                page = try await requestPage(offset: items.count)
+            }
+            guard page.count == expectedCount, !page.items.isEmpty else { throw Failure.inconsistentList }
+            for item in page.items {
+                guard ids.insert(item.id).inserted else { throw Failure.inconsistentList }
+                items.append(item)
+            }
+            pageNumber += 1
+        }
+        guard items.count == expectedCount, ids.count == expectedCount else { throw Failure.inconsistentList }
+
+        var profiles: [Int: VKUserProfile] = [:]
+        for item in items {
+            if let profile = item.profile, hasName(profile) { profiles[item.id] = profile }
+        }
+        let missing = items.filter { profiles[$0.id] == nil }.map { String($0.id) }
+        for offset in stride(from: 0, to: missing.count, by: pageSize) {
+            try Task.checkCancellation()
+            let batch = missing[offset..<min(offset + pageSize, missing.count)].joined(separator: ",")
+            let result = try await client.call(method: "users.get", parameters: ["user_ids": batch, "fields": fields], httpMethod: "GET", as: [VKUserProfile].self)
+            for profile in result where hasName(profile) { profiles[profile.id] = profile }
+        }
+        return try items.map { item in
+            guard let profile = profiles[item.id], profile.friendStatus == nil || profile.friendStatus == 2 else {
+                throw Failure.inconsistentList
+            }
+            return IncomingFriendRequest(profile: profile, mutualCount: item.mutualCount)
+        }
+    }
+
+    private func requestPage(offset: Int) async throws -> RequestPage {
+        try await client.call(method: "friends.getRequests", parameters: [
+            "out": "0", "suggested": "0", "extended": "1", "need_mutual": "1", "fields": fields,
+            "offset": String(offset), "count": String(pageSize)
+        ], httpMethod: "GET", as: RequestPage.self)
+    }
+
+    private func hasName(_ profile: VKUserProfile) -> Bool {
+        [profile.firstName, profile.lastName].compactMap { $0 }.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    func mutualCount(with id: Int) async throws -> Int? {
+        let result = try await client.call(method: "friends.getMutual", parameters: [
+            "target_uid": String(id), "need_common_count": "1"
+        ], httpMethod: "GET", as: MutualFriends.self)
+        return result.commonCount ?? result.commonFriends?.count
+    }
+
+    func resolve(_ id: Int, action: FriendRequestAction) async throws {
+        let relationships = try await client.call(method: "friends.areFriends", parameters: ["user_ids": String(id)], httpMethod: "GET", as: [Relationship].self)
+        guard relationships.first(where: { $0.userId == id })?.friendStatus == 2 else { throw Failure.requestChanged }
+        let method = action == .accept ? "friends.add" : "friends.delete"
+        do {
+            let result = try await client.call(method: method, parameters: ["user_id": String(id)], httpMethod: "POST", as: MutationResponse.self)
+            let succeeded = action == .accept ? result.code == 2 : result.code == 1 && result.incomingRequestDeleted != false
+            guard succeeded else { throw Failure.requestChanged }
+        } catch APIError.vk(let code, _) where action == .decline && [3, 15].contains(code) {
+            throw Failure.declineUnavailable
+        }
     }
 }
