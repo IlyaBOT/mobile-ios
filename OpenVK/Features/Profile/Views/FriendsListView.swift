@@ -15,11 +15,26 @@ enum FriendSortOrder: String, CaseIterable {
 struct FriendsListView: View {
 
     let ownerID: Int
+    @EnvironmentObject private var auth: AuthService
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @Binding var selectedMedia: Attachment?
     @Binding var owningPost: Post?
     @State private var friends: [User] = []
     @State private var isLoading = false
-    @State private var errorMessage: String? = nil
+    @State private var errorMessage: String?
+    @State private var actionError: String?
+    @State private var friendsCount: Int?
+    @State private var friendsLoadID = UUID()
+
+    private var showsRequests: Bool { ownerID > 0 && ownerID == auth.currentUser?.uid }
+
+    private var webRequestsURL: URL? {
+        let url = AppConfig.webBaseURL.appendingPathComponent("friends\(ownerID)")
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        components?.queryItems = [URLQueryItem(name: "act", value: "incoming")]
+        return components?.url
+    }
 
     init(ownerID: Int, selectedMedia: Binding<Attachment?> = .constant(nil), owningPost: Binding<Post?> = .constant(nil)) {
         self.ownerID = ownerID
@@ -90,78 +105,46 @@ struct FriendsListView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .topTrailing) {
-                if isLoading {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let err = errorMessage {
-                    Text(err)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            if sortedFriends.isEmpty {
-                                emptyState
-                            } else if sortOrder == .alphabet {
-                                ForEach(groupedByLetter, id: \.0) { letter, users in
-                                    VStack(spacing: 0) {
-                                        sectionHeader(letter)
-                                        ForEach(users) { user in
-                                            NavigationLink(destination: ProfileView(user: user, selectedMedia: $selectedMedia, owningPost: $owningPost)) {
-                                                friendRow(user)
-                                            }
-                                            .buttonStyle(PlainButtonStyle())
-                                            SectionSeparator()
-                                        }
-                                    }
-                                    .id(letter)
-                                }
-                            } else {
-                                ForEach(sortedFriends) { user in
-                                    NavigationLink(destination: ProfileView(user: user, selectedMedia: $selectedMedia, owningPost: $owningPost)) {
-                                        friendRow(user)
-                                    }
-                                    .buttonStyle(PlainButtonStyle())
-                                    SectionSeparator()
-                                }
-                            }
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        if showsRequests {
+                            requestSection
                         }
+                        friendsSection
                     }
+                }
 
-                    if sortOrder == .alphabet && !sortedFriends.isEmpty {
-                        VStack(spacing: 0) {
-                            ForEach(sectionLetters, id: \.self) { letter in
-                                Text(letter)
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(dragSelectedLetter == letter ? Color(.label) : .appAccent)
-                                    .scaleEffect(dragSelectedLetter == letter ? 1.3 : 1.0)
-                                    .frame(width: 24, height: 16)
-                            }
-                            Spacer()
+                if sortOrder == .alphabet && !sortedFriends.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(sectionLetters, id: \.self) { letter in
+                            Text(letter)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(dragSelectedLetter == letter ? Color(.label) : .appAccent)
+                                .scaleEffect(dragSelectedLetter == letter ? 1.3 : 1.0)
+                                .frame(width: 24, height: 16)
                         }
-                        .background(Color.clear)
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    let y = value.location.y
-                                    let index = Int(y / 16)
-                                    let clampedIndex = max(0, min(sectionLetters.count - 1, index))
-                                    let letter = sectionLetters[clampedIndex]
-                                    if dragSelectedLetter != letter {
-                                        dragSelectedLetter = letter
-                                        HapticManager.impact(.light)
-                                        proxy.scrollTo(letter, anchor: .top)
-                                    }
-                                }
-                                .onEnded { _ in
-                                    dragSelectedLetter = nil
-                                }
-                        )
-                        .padding(.trailing, 2)
-                        .padding(.top, 16)
+                        Spacer()
                     }
+                    .background(Color.clear)
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let y = value.location.y
+                                let index = Int(y / 16)
+                                let clampedIndex = max(0, min(sectionLetters.count - 1, index))
+                                let letter = sectionLetters[clampedIndex]
+                                if dragSelectedLetter != letter {
+                                    dragSelectedLetter = letter
+                                    HapticManager.impact(.light)
+                                    proxy.scrollTo(letter, anchor: .top)
+                                }
+                            }
+                            .onEnded { _ in
+                                dragSelectedLetter = nil
+                            }
+                    )
+                    .padding(.trailing, 2)
+                    .padding(.top, 16)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -171,20 +154,158 @@ struct FriendsListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .customBackButton(title: "Назад")
         .toolbar { toolbarContent }
-        .searchable(text: $searchQuery, prompt: "Поиск друзей")
-        .refreshable {
-            await refresh()
+        .searchable(text: $searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Поиск друзей")
+        .refreshable { await refresh() }
+        .task(id: ownerID) { await refresh() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active && showsRequests {
+                Task { await refresh() }
+            }
         }
-        .onAppear {
-            loadFriends()
+        .alert("Не удалось обработать заявку", isPresented: Binding(
+            get: { actionError != nil }, set: { if !$0 { actionError = nil } }
+        )) {
+            Button("OK", role: .cancel) { actionError = nil }
+            if let webRequestsURL {
+                Button("Открыть заявки на сайте") { openURL(webRequestsURL) }
+            }
+        } message: {
+            Text(actionError ?? "")
         }
     }
 
     private func refresh() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            loadFriends {
-                continuation.resume()
+        async let friendsLoad: Void = loadFriends()
+        if showsRequests { await auth.refreshFriendRequests() }
+        await friendsLoad
+    }
+
+    @ViewBuilder
+    private var requestSection: some View {
+        let requests = auth.friendRequests
+        if let rows = requests.rows, !rows.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "person.badge.plus")
+                    .foregroundStyle(Color.appAccent)
+                (Text("Запросы в друзья: ") + Text("\(requests.count ?? rows.count)").foregroundColor(.appAccent))
+                Spacer(minLength: 0)
             }
+            .font(.headline)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .accessibilityAddTraits(.isHeader)
+
+            ForEach(rows) { request in
+                requestRow(request)
+            }
+            SectionSeparator()
+        }
+        if let error = requests.error {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Не удалось загрузить заявки").font(.headline)
+                Text(error).font(.footnote).foregroundStyle(.secondary)
+                Button("Повторить") { Task { await auth.refreshFriendRequests() } }
+                if requests.rows == nil, requests.count ?? 0 > 0, let webRequestsURL {
+                    Link("Открыть заявки на сайте", destination: webRequestsURL)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            SectionSeparator()
+        } else if requests.rows == nil {
+            ProgressView("Загрузка заявок")
+                .frame(maxWidth: .infinity)
+                .padding(12)
+        }
+    }
+
+    private func requestRow(_ request: IncomingFriendRequest) -> some View {
+        let user = makeUser(request.profile)
+        return HStack(spacing: 8) {
+            NavigationLink(destination: ProfileView(user: user, selectedMedia: $selectedMedia, owningPost: $owningPost)) {
+                FriendRequestProfile(user: user, request: request, ownerID: ownerID)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if auth.friendRequests.actingOn == request.id {
+                ProgressView().frame(width: 96, height: 44)
+            } else {
+                requestButton("Принять заявку", icon: "person.badge.plus", action: .accept, request: request)
+                requestButton("Отклонить заявку", icon: "xmark", action: .decline, request: request)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private func requestButton(_ label: String, icon: String, action: FriendRequestAction, request: IncomingFriendRequest) -> some View {
+        Button {
+            Task {
+                do {
+                    try await auth.resolveFriendRequest(request.id, action: action)
+                    if action == .accept { await loadFriends() }
+                } catch {
+                    actionError = error.localizedDescription
+                    await auth.refreshFriendRequests()
+                }
+            }
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(action == .accept ? Color.white : Color.primary)
+                .frame(width: 44, height: 44)
+                .background(action == .accept ? Color.appAccent : Color(.tertiarySystemFill), in: Circle())
+                .contentShape(Circle())
+        }
+        .accessibilityLabel(label)
+        .buttonStyle(.plain)
+        .disabled(auth.friendRequests.actingOn != nil)
+    }
+
+    @ViewBuilder
+    private var friendsSection: some View {
+        if let friendsCount {
+            Text("Друзья · \(friendsCount)")
+                .font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .accessibilityAddTraits(.isHeader)
+        }
+        if isLoading && friends.isEmpty {
+            ProgressView().frame(maxWidth: .infinity).padding(24)
+        } else if let errorMessage {
+            VStack(spacing: 12) {
+                Text(errorMessage).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Повторить") { Task { await loadFriends() } }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(24)
+        }
+        if friendsCount != nil && sortedFriends.isEmpty {
+            emptyState
+        } else if sortOrder == .alphabet {
+            ForEach(groupedByLetter, id: \.0) { letter, users in
+                VStack(spacing: 0) {
+                    sectionHeader(letter)
+                    ForEach(users) { user in friendLink(user) }
+                }
+                .id(letter)
+            }
+        } else {
+            ForEach(sortedFriends) { user in friendLink(user) }
+        }
+    }
+
+    private func friendLink(_ user: User) -> some View {
+        VStack(spacing: 0) {
+            NavigationLink(destination: ProfileView(user: user, selectedMedia: $selectedMedia, owningPost: $owningPost)) {
+                friendRow(user).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("friend-\(user.uid)")
+            SectionSeparator()
         }
     }
 
@@ -296,53 +417,78 @@ struct FriendsListView: View {
         }
     }
 
-    private func loadFriends(completion: (() -> Void)? = nil) {
-        isLoading = friends.isEmpty
+    @MainActor
+    private func loadFriends() async {
+        let loadID = UUID()
+        friendsLoadID = loadID
+        isLoading = true
         errorMessage = nil
-        
-        APIClient.shared.call(
-            method: "friends.get",
-            parameters: [
-                "user_id": "\(ownerID)",
-                "fields": "photo_100,photo_200,city,online,status,friend_status,counters,about,personal,sex,site,last_seen",
-                "count": "100"
-            ],
-            httpMethod: "GET",
-            as: VKSearchResponseInner<VKUserProfile>.self
-        ) { result in
-            isLoading = false
-            switch result {
-            case .success(let inner):
-                let mapped = (inner.items ?? []).map { vkUser -> User in
-                    let name = "\(vkUser.firstName ?? "") \(vkUser.lastName ?? "")".trimmingCharacters(in: .whitespacesAndNewlines)
-                    let lastSeenText: String?
-                    if let ls = vkUser.lastSeen?.time {
-                        let date = Date(timeIntervalSince1970: ls)
-                        lastSeenText = date.openvkLastSeen(sex: vkUser.sex)
-                    } else {
-                        lastSeenText = nil
-                    }
-                    return User(
-                        uid: vkUser.id,
-                        username: vkUser.screenName ?? "id\(vkUser.id)",
-                        displayName: name.isEmpty ? "Пользователь" : name,
-                        avatarURL: (vkUser.photo200 ?? vkUser.photo100).flatMap { URL(string: $0) },
-                        city: vkUser.city?.title,
-                        isOnline: vkUser.online == 1,
-                        onlinePlatform: vkUser.lastSeen?.platformName,
-                        lastSeen: lastSeenText,
-                        isFriend: vkUser.friendStatus == 3,
-                        status: vkUser.status,
-                        photoCount: vkUser.counters?.photos,
-                        about: vkUser.about,
-                        site: vkUser.site
-                    )
+        defer { if friendsLoadID == loadID { isLoading = false } }
+        do {
+            let response = try await APIClient.shared.call(
+                method: "friends.get",
+                parameters: [
+                    "user_id": String(ownerID),
+                    "fields": "photo_100,photo_200,city,online,status,friend_status,counters,about,personal,sex,site,last_seen",
+                    "count": "100"
+                ],
+                as: VKSearchResponseInner<VKUserProfile>.self
+            )
+            guard !Task.isCancelled, friendsLoadID == loadID else { return }
+            guard let items = response.items else { throw APIError.invalidResponse }
+            friends = items.map(makeUser)
+            friendsCount = response.count ?? items.count
+        } catch {
+            guard !Task.isCancelled, friendsLoadID == loadID else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func makeUser(_ profile: VKUserProfile) -> User {
+        let name = "\(profile.firstName ?? "") \(profile.lastName ?? "")".trimmingCharacters(in: .whitespacesAndNewlines)
+        let lastSeen = (profile.lastSeen?.time).map { Date(timeIntervalSince1970: $0).openvkLastSeen(sex: profile.sex) }
+        return User(
+            uid: profile.id,
+            username: profile.screenName ?? "id\(profile.id)",
+            displayName: name.isEmpty ? "Пользователь" : name,
+            avatarURL: (profile.photo200 ?? profile.photo100).flatMap { URL(string: $0) },
+            city: profile.city?.title,
+            isOnline: profile.online == 1,
+            onlinePlatform: profile.lastSeen?.platformName,
+            lastSeen: lastSeen,
+            isFriend: profile.friendStatus == 3,
+            status: profile.status,
+            photoCount: profile.counters?.photos,
+            about: profile.about,
+            site: profile.site,
+            isOfficial: profile.verified == 1
+        )
+    }
+}
+
+private struct FriendRequestProfile: View {
+    let user: User
+    let request: IncomingFriendRequest
+    let ownerID: Int
+    @EnvironmentObject private var auth: AuthService
+    @State private var mutualCount: Int?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Avatar(user: user, size: 44)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(user.displayName).font(.body.weight(.medium))
+                if let count = request.mutualCount ?? mutualCount, count > 0 {
+                    Text("Общие друзья: \(count)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-                self.friends = mapped
-            case .failure(let error):
-                self.errorMessage = error.localizedDescription
             }
-            completion?()
+        }
+        .task(id: request.id) {
+            if request.mutualCount == nil {
+                mutualCount = await auth.mutualFriendsCount(with: request.id, for: ownerID)
+            }
         }
     }
 }
