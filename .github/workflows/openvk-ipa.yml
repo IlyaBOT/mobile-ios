@@ -59,8 +59,9 @@ jobs:
             printf 'import Foundation\n'
             sed -n '/^struct VKCountersResponse:/,/^}/p' OpenVK/Data/DTOs/VKAuthDTO.swift
             awk '/^struct VKUserProfile:/ { copy=1 } /^struct VKPhotosResponse:/ { copy=0 } copy' OpenVK/Services/ProfileService.swift
-            sed -n '/^struct IncomingFriendRequestsState:/,$p' OpenVK/Services/AuthService.swift
+            sed -n '/^struct IncomingFriendRequestsState {/,$p' OpenVK/Services/AuthService.swift
           } > "$sources/FriendRequests.swift"
+          grep -q "^struct IncomingFriendRequestsAPI " "$sources/FriendRequests.swift"
           cat > "$sources/Runtime.swift" <<'SWIFT'
           import Foundation
           final class AuthService { static let shared = AuthService(); var token: String?; func signOut() {} }
